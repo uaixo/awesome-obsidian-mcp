@@ -36,7 +36,7 @@ import type { NoteContext } from './jsonlogic-worker.js';
 import {
   canonicalContent,
   flattenDocumentMap,
-  flattenHeadingTree,
+  flattenHeadingTreeEntries,
   hasIntegerKey,
   inNoteOrder,
   isIntegerKey,
@@ -284,10 +284,11 @@ const WALK_STORE_CHARS = 32 * 1024 * 1024;
 /** A text hit with its match locations capped at `maxMatchesPerHit`; a capped hit carries `truncated` and `totalMatches`. */
 type ClippedTextHit = TextSearchHit & { totalMatches?: number; truncated?: boolean };
 
-/** A stored walk's hit list, by the search mode that produced it. */
+/** A stored walk's payload, by the mode that produced it. */
 type WalkHits =
   | { hits: StructuredSearchHit[]; mode: 'jsonlogic' }
-  | { hits: ClippedTextHit[]; mode: 'text' };
+  | { hits: ClippedTextHit[]; mode: 'text' }
+  | { listings: Map<string, readonly string[]>; mode: 'list' };
 
 /**
  * A scoped walk's full hit list, kept under `id` for the pages after its
@@ -337,6 +338,34 @@ function storedTextHits(
     copies.push(JSON.parse(json));
   }
   return { chars, hits: copies };
+}
+
+/**
+ * A list-notes walk's active folder listings as stored, with its retained
+ * character count (key plus every folder path and entry name), or `undefined`
+ * once the size passes `limit`. Copies each folder's array so cached snapshots
+ * stay immutable.
+ */
+function storedListWalk(
+  key: string,
+  listings: ReadonlyMap<string, readonly string[]>,
+  limit: number,
+): { chars: number; listings: Map<string, readonly string[]> } | undefined {
+  let chars = key.length;
+  if (chars > limit) return;
+  const copy = new Map<string, readonly string[]>();
+  for (const [dir, files] of listings) {
+    chars += dir.length + 1;
+    if (chars > limit) return;
+    const entries: string[] = [];
+    for (const file of files) {
+      chars += file.length + 1;
+      if (chars > limit) return;
+      entries.push(file);
+    }
+    copy.set(dir, entries);
+  }
+  return { chars, listings: copy };
 }
 
 /** `hit` with its match locations capped at `cap`. */
@@ -488,7 +517,7 @@ export class ObsidianService {
    */
   #patchFormat: { format: Promise<PatchFormat>; owner: Context } | undefined;
 
-  /** Stored scoped text and JSONLogic walks by id, least recently read first (`pageText`, `pageJsonLogic`). */
+  /** Stored scoped text, JSONLogic, and list-notes walks by id, least recently read first. */
   readonly #walks = new Map<string, StoredWalk>();
   #walkChars = 0;
 
@@ -560,6 +589,8 @@ export class ObsidianService {
    */
   async close(): Promise<void> {
     this.#bodyReads.dispose();
+    this.#walks.clear();
+    this.#walkChars = 0;
     const dispatcher: Partial<Pick<Dispatcher, 'close'>> = this.#dispatcher;
     await dispatcher.close?.();
   }
@@ -634,6 +665,39 @@ export class ObsidianService {
   async resolveTarget(ctx: Context, target: NoteTarget): Promise<PathTarget> {
     if (target.type === 'path') return target;
     return this.pinTarget(target, (await this.getNoteJson(ctx, target)).path);
+  }
+
+  /**
+   * Pin `target` and gate write scope before any pre-read. A path target is
+   * gated with zero upstream calls; an `active` or `periodic` target resolves
+   * once (read-gated) and is write-gated under its `resolvedFrom` label so a
+   * denial never leaks the resolved path.
+   */
+  async resolveWritableTarget(ctx: Context, target: NoteTarget): Promise<PathTarget> {
+    const resolved = await this.resolveTarget(ctx, target);
+    this.#policy.assertWritable(resolved.path, resolved.resolvedFrom);
+    return resolved;
+  }
+
+  /**
+   * Read `target` as `NoteJson` and gate write scope in one upstream read.
+   * A path target checks write scope before any request; an `active` or
+   * `periodic` target fetches once, pins to the resolved path, and checks
+   * write scope under its `resolvedFrom` label.
+   */
+  async getWritableNoteJson(
+    ctx: Context,
+    target: NoteTarget,
+  ): Promise<{ note: NoteJson; pinned: PathTarget }> {
+    if (target.type === 'path') {
+      this.#policy.assertWritable(target.path, target.resolvedFrom);
+      const note = await this.getNoteJson(ctx, target);
+      return { note, pinned: target };
+    }
+    const note = await this.getNoteJson(ctx, target);
+    const pinned = this.pinTarget(target, note.path);
+    this.#policy.assertWritable(pinned.path, pinned.resolvedFrom);
+    return { note, pinned };
   }
 
   /**
@@ -718,6 +782,7 @@ export class ObsidianService {
     const format = await this.#wireFormat(ctx, safe, instruction);
     const {
       target: resolvedTarget,
+      wireTarget,
       note,
       anchored,
     } = await this.#resolveHeadingTarget(ctx, safe, instruction, format);
@@ -747,10 +812,12 @@ export class ObsidianService {
       this.#refuseDroppedDefinition(safe, resolved, await readNote(), continuation?.within);
     }
     const body = continuation
-      ? v2Instruction(resolved, continuation.content, continuation.within)
+      ? v2Instruction(resolved, continuation.content, continuation.within, wireTarget)
       : v2Instruction(
           resolved,
           await this.#sectionRelativeContent(safe, resolved, content, readNote),
+          undefined,
+          wireTarget,
         );
     await this.#request(ctx, url, {
       method: 'PATCH',
@@ -811,7 +878,11 @@ export class ObsidianService {
 
   // ── Listings ─────────────────────────────────────────────────────────────
 
-  async listFiles(ctx: Context, dirPath?: string): Promise<FileListing> {
+  async listFiles(
+    ctx: Context,
+    dirPath?: string,
+    opts?: { retry?: boolean; timeoutMs?: number },
+  ): Promise<FileListing> {
     let url = '/vault/';
     let normalized = '';
     if (dirPath) {
@@ -828,7 +899,12 @@ export class ObsidianService {
     if (normalized) {
       this.#policy.assertListable(normalized);
     }
-    const res = await this.#request(ctx, url, { method: 'GET', listRead: true });
+    const res = await this.#request(ctx, url, {
+      method: 'GET',
+      listRead: true,
+      ...(opts?.retry !== undefined ? { retry: opts.retry } : {}),
+      ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
     const listing = (await res.json()) as RawFileListing;
     if (!this.#policy.restrictsReads) return listing;
     return { files: this.#policy.filterListing(normalized, listing.files) };
@@ -1141,9 +1217,59 @@ export class ObsidianService {
   }
 
   /**
-   * The walk `walk` names when it was stored by a search in `mode` under
-   * `key` and has not expired, re-inserted with its lifetime restarted so the
-   * map stays in last-read order; otherwise `undefined`.
+   * Read a stored list-notes walk's cached folder listings when `walk` names a
+   * live list walk under `key`, refreshing its TTL and LRU position; otherwise
+   * `undefined`.
+   */
+  getListWalk(
+    walk: string | undefined,
+    key: string,
+  ): ReadonlyMap<string, readonly string[]> | undefined {
+    return this.#readWalk(walk, 'list', key)?.listings;
+  }
+
+  /**
+   * Store or update a list-notes walk's active folder listings under the shared
+   * TTL/LRU budget ({@link WALK_TTL_MS} / {@link WALK_STORE_CHARS}). Reuses
+   * `walk` when it names a live list walk for the same `key`, or mints a fresh
+   * id otherwise. Returns `undefined` (dropping any prior entry for `walk`
+   * under `key`) when the walk exceeds the store budget.
+   */
+  saveListWalk(
+    walk: string | undefined,
+    key: string,
+    listings: ReadonlyMap<string, readonly string[]>,
+  ): string | undefined {
+    const existing = walk === undefined ? undefined : this.#walks.get(walk);
+    const now = Date.now();
+    const reusable =
+      isWalkOf(existing, 'list') && existing.key === key && existing.expiresAt > now
+        ? existing
+        : undefined;
+    if (reusable) {
+      this.#walks.delete(reusable.id);
+      this.#walkChars -= reusable.chars;
+    }
+    const stored = storedListWalk(key, listings, WALK_STORE_CHARS);
+    if (!stored) return;
+    return this.#storeWalk({ mode: 'list', key, ...stored }, reusable?.id);
+  }
+
+  /**
+   * Release a completed list-notes walk's cached folder listings when `walk`
+   * names a list walk for `key`.
+   */
+  deleteListWalk(walk: string | undefined, key: string): void {
+    const stored = walk === undefined ? undefined : this.#walks.get(walk);
+    if (!isWalkOf(stored, 'list') || stored.key !== key) return;
+    this.#walks.delete(stored.id);
+    this.#walkChars -= stored.chars;
+  }
+
+  /**
+   * The walk `walk` names when it was stored in `mode` under `key` and has not
+   * expired, re-inserted with its lifetime restarted so the map stays in
+   * last-read order; otherwise `undefined`.
    */
   #readWalk<M extends WalkHits['mode']>(
     walk: string | undefined,
@@ -1151,19 +1277,29 @@ export class ObsidianService {
     key: string,
   ): (StoredWalk & { mode: M }) | undefined {
     const stored = walk === undefined ? undefined : this.#walks.get(walk);
-    if (!isWalkOf(stored, mode) || stored.key !== key || stored.expiresAt <= Date.now()) return;
+    if (!stored) return;
+    const now = Date.now();
+    if (stored.expiresAt <= now) {
+      this.#walks.delete(stored.id);
+      this.#walkChars -= stored.chars;
+      return;
+    }
+    if (!isWalkOf(stored, mode) || stored.key !== key) return;
     this.#walks.delete(stored.id);
-    stored.expiresAt = Date.now() + WALK_TTL_MS;
+    stored.expiresAt = now + WALK_TTL_MS;
     this.#walks.set(stored.id, stored);
     return stored;
   }
 
   /**
-   * Store a walk under a fresh id, first dropping expired walks and, while the
-   * store would pass {@link WALK_STORE_CHARS}, the least recently read. A walk
-   * larger than the whole store is not kept.
+   * Store a walk under `preferredId` (or a fresh id), first dropping expired
+   * walks and, while the store would pass {@link WALK_STORE_CHARS}, the least
+   * recently read. A walk larger than the whole store is not kept.
    */
-  #storeWalk(walk: WalkHits & { chars: number; key: string }): string | undefined {
+  #storeWalk(
+    walk: WalkHits & { chars: number; key: string },
+    preferredId?: string,
+  ): string | undefined {
     if (walk.chars > WALK_STORE_CHARS) return;
     const now = Date.now();
     // Every walk lives WALK_TTL_MS past its last read, so expired walks lead the last-read order.
@@ -1172,7 +1308,7 @@ export class ObsidianService {
       this.#walks.delete(id);
       this.#walkChars -= old.chars;
     }
-    const id = crypto.randomUUID();
+    const id = preferredId ?? crypto.randomUUID();
     this.#walks.set(id, { ...walk, id, expiresAt: now + WALK_TTL_MS });
     this.#walkChars += walk.chars;
     return id;
@@ -1641,15 +1777,20 @@ export class ObsidianService {
    * already carry the delimiter pass through unexpanded; non-heading targets
    * skip resolution entirely.
    *
-   * The resolved path must then name exactly one heading. The 1.x map the
-   * PATCH resolves against keys headings by full path, so a path that repeats
-   * in the note is listed once, at its last occurrence — the PATCH would land
-   * on the last repeat while a section read returns the first. A write to a
-   * repeated path is rejected as ambiguous. The count comes from the plugin's
-   * own parse (`#headingIndex`) wherever the plugin serves one, so the map the
-   * PATCH resolves against is also the one that counts its repeats. A note
-   * read for that parse comes back as `note`, for `v1HeadingBody` and the
-   * rest of the write.
+   * The resolved path must then name exactly one heading (or, for a
+   * `createTargetIfMissing` write to a missing heading, have at most one
+   * occurrence of its deepest existing ancestor). The 1.x map keys headings by
+   * full path (last occurrence wins), while 2.0 matches each segment by exact
+   * tree key (where later siblings carry `U+FC750` suffixes). A write to a
+   * repeated path — or a create under a repeated deepest existing ancestor —
+   * is rejected as `ambiguous_section` before any PATCH. For a unique heading
+   * or a create under a unique deepest existing ancestor on 2.0, `wireTarget`
+   * carries the map's disambiguated wire-key segments (plus any missing tail
+   * segments) while `target` stays the plain `::` locator returned to callers.
+   * The count comes from the plugin's own parse (`#headingIndex`) wherever the
+   * plugin serves one, so the map the PATCH resolves against is also the one
+   * that counts its repeats. A note read for that parse comes back as `note`,
+   * for `v1HeadingBody` and the rest of the write.
    *
    * `anchored` is whether the map places the write by a heading the note has:
    * the resolved heading itself, or, for a write that creates it, an existing
@@ -1663,48 +1804,97 @@ export class ObsidianService {
     target: NoteTarget,
     instruction: PatchInstruction,
     format: PatchFormat,
-  ): Promise<{ anchored: boolean; note: string | undefined; target: string }> {
-    if (instruction.targetType !== 'heading')
-      return { target: instruction.target, note: undefined, anchored: false };
-    const { headings, occurrences, note } = await this.#headingIndex(ctx, target, format);
+  ): Promise<{
+    anchored: boolean;
+    note: string | undefined;
+    target: string;
+    wireTarget: string[] | undefined;
+  }> {
+    if (instruction.targetType !== 'heading') {
+      return {
+        target: instruction.target,
+        note: undefined,
+        anchored: false,
+        wireTarget: undefined,
+      };
+    }
+    const { headings, occurrences, note, rawByPath } = await this.#headingIndex(
+      ctx,
+      target,
+      format,
+    );
     const resolved = instruction.target.includes(HEADING_DELIMITER)
       ? instruction.target
       : this.#expandHeadingLeaf(target, instruction.target, headings);
 
     const repeats = occurrences.filter((p) => p === resolved);
-    if (repeats.length <= 1) {
-      const anchored =
-        repeats.length === 1 ||
-        (instruction.createTargetIfMissing === true &&
-          deepestAncestor(occurrences, resolved) !== undefined);
-      return { target: resolved, note, anchored };
+    if (repeats.length === 1) {
+      return { target: resolved, note, anchored: true, wireTarget: rawByPath?.get(resolved) };
+    }
+    if (repeats.length > 1) {
+      const display = displayPath(this.#targetToPath(target));
+      const named =
+        resolved === instruction.target ? `'${resolved}'` : `'${instruction.target}' (${resolved})`;
+      throw conflict(
+        `Heading ${named} occurs ${repeats.length} times in ${display}, so a section write cannot tell which one to edit.`,
+        {
+          path: display,
+          reason: 'ambiguous_section',
+          candidates: repeats,
+          recovery: {
+            hint: `Every heading in \`candidates\` has the same full path, so no section locator picks one. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry. obsidian_get_note with format "section" reads the first occurrence.`,
+          },
+        },
+      );
     }
 
-    const display = displayPath(this.#targetToPath(target));
-    const named =
-      resolved === instruction.target ? `'${resolved}'` : `'${instruction.target}' (${resolved})`;
-    throw conflict(
-      `Heading ${named} occurs ${repeats.length} times in ${display}, so a section write cannot tell which one to edit.`,
-      {
-        path: display,
-        reason: 'ambiguous_section',
-        candidates: repeats,
-        recovery: {
-          hint: `Every heading in \`candidates\` has the same full path, so no section locator picks one. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry. obsidian_get_note with format "section" reads the first occurrence.`,
+    if (instruction.createTargetIfMissing !== true) {
+      return { target: resolved, note, anchored: false, wireTarget: undefined };
+    }
+    const ancestor = deepestAncestor(occurrences, resolved);
+    if (ancestor === undefined) {
+      return { target: resolved, note, anchored: false, wireTarget: undefined };
+    }
+    const ancestorPath = occurrences[ancestor.index] as string;
+    const ancestorRepeats = occurrences.filter((p) => p === ancestorPath);
+    if (ancestorRepeats.length > 1) {
+      const display = displayPath(this.#targetToPath(target));
+      const ancestorLabel = ancestorPath === '' ? '(untitled)' : `'${ancestorPath}'`;
+      throw conflict(
+        `Cannot create heading '${resolved}' in ${display}: its deepest existing ancestor ${ancestorLabel} occurs ${ancestorRepeats.length} times, so a section write cannot tell which one to place it under.`,
+        {
+          path: display,
+          reason: 'ambiguous_section',
+          candidates: ancestorRepeats,
+          recovery: {
+            hint: `Every heading in \`candidates\` has the same full path, so no section locator picks which parent to create under. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry.`,
+          },
         },
-      },
-    );
+      );
+    }
+    const ancestorRaw = rawByPath?.get(ancestorPath);
+    const tail = resolved
+      .slice(ancestorPath.length + HEADING_DELIMITER.length)
+      .split(HEADING_DELIMITER);
+    return {
+      target: resolved,
+      note,
+      anchored: true,
+      wireTarget: ancestorRaw ? [...ancestorRaw, ...tail] : undefined,
+    };
   }
 
   /**
    * The note's heading paths as the plugin parses them, in one request:
    * `headings` lists each distinct path the way the 1.x document map does
-   * (what a leaf expands against), and `occurrences` lists every heading,
-   * repeats included (what the repeat count reads).
+   * (what a leaf expands against), `occurrences` lists every heading, repeats
+   * included (what the repeat count reads), and on 2.0 `rawByPath` maps each
+   * path to its raw wire-key segments (carrying any `U+FC750` occurrence
+   * suffixes on repeated ancestors).
    *
-   * On 2.0 both come from the document map, whose tree keeps a key per repeat;
-   * flattened with the repeat suffixes stripped and collapsed, it is the 1.x
-   * `headings` array exactly, since both formats read the same parser's
+   * On 2.0 all three come from the document map, whose tree keeps a key per
+   * repeat; flattened with the repeat suffixes stripped and collapsed, it is
+   * the 1.x `headings` array exactly, since both formats read the same parser's
    * top-level heading tokens. Plugin v4.x serves only the 1.x array, which
    * cannot count repeats, so there the note body is fetched and scanned
    * locally (`listHeadingPaths`), which finds headings with the same `marked`
@@ -1719,7 +1909,12 @@ export class ObsidianService {
     ctx: Context,
     target: NoteTarget,
     format: PatchFormat,
-  ): Promise<{ headings: string[]; note?: string; occurrences: string[] }> {
+  ): Promise<{
+    headings: string[];
+    note?: string;
+    occurrences: string[];
+    rawByPath?: Map<string, string[]>;
+  }> {
     const url = this.#targetToPath(target);
     if (format === '1') {
       const map = await this.#fetchDocumentMap<DocumentMap>(ctx, url, format);
@@ -1728,12 +1923,19 @@ export class ObsidianService {
       return { headings: inNoteOrder(map.headings, occurrences), note: content, occurrences };
     }
     const map = await this.#fetchDocumentMap<RawDocumentMapV2>(ctx, url, format);
-    const flat = flattenHeadingTree(map.headings);
+    const entries = flattenHeadingTreeEntries(map.headings);
+    const flat = entries.map((e) => e.path);
+    const rawByPath = new Map<string, string[]>();
+    for (const { path, raw } of entries) {
+      if (!rawByPath.has(path)) rawByPath.set(path, raw);
+    }
     const distinct = (paths: string[]) => [...new Set(paths)].filter(Boolean);
-    if (!hasIntegerKey(map.headings)) return { headings: distinct(flat), occurrences: flat };
+    if (!hasIntegerKey(map.headings)) {
+      return { headings: distinct(flat), occurrences: flat, rawByPath };
+    }
     const { content } = await this.#rawGetNoteJson(ctx, target);
     const occurrences = inNoteOrder(flat, listHeadingPaths(content));
-    return { headings: distinct(occurrences), note: content, occurrences };
+    return { headings: distinct(occurrences), note: content, occurrences, rawByPath };
   }
 
   /**
@@ -1918,6 +2120,10 @@ export class ObsidianService {
       missingOk?: boolean;
       /** The request's cancellation, when it is narrower than `ctx.signal` (a search's deadline). */
       signal?: AbortSignal;
+      /** Set `false` for best-effort side-reads that must not retry on transient failures. */
+      retry?: boolean;
+      /** Per-attempt timeout ceiling in ms (capped by `OBSIDIAN_REQUEST_TIMEOUT_MS`). */
+      timeoutMs?: number;
     },
   ): Promise<UndiciResponse> {
     const url = `${this.#config.baseUrl}${pathAndQuery}`;
@@ -1926,7 +2132,10 @@ export class ObsidianService {
       Authorization: `Bearer ${this.#config.apiKey}`,
     };
     const signal = init.signal ?? ctx.signal;
-    const timeoutMs = this.#config.requestTimeoutMs;
+    const timeoutMs =
+      init.timeoutMs !== undefined
+        ? Math.min(this.#config.requestTimeoutMs, init.timeoutMs)
+        : this.#config.requestTimeoutMs;
     /**
      * A scoped search hands its requests a signal of its own carrying the
      * search's deadline (`withScopedDeadline`): 45 s from the search's start,
@@ -1956,7 +2165,8 @@ export class ObsidianService {
             },
             timed,
           ),
-        (expiry) => this.#timeoutError(boundMs < timeoutMs ? 'call' : 'request', expiry),
+        (expiry) =>
+          this.#timeoutError(boundMs < timeoutMs ? 'call' : 'request', expiry, { timeoutMs }),
       );
       if (res.status === 404 && init.missingOk) return res;
       if (!res.ok) {
@@ -1975,7 +2185,7 @@ export class ObsidianService {
       return res;
     };
 
-    if (!RETRY_SAFE_METHODS.has(init.method.toUpperCase())) {
+    if (init.retry === false || !RETRY_SAFE_METHODS.has(init.method.toUpperCase())) {
       return await exec({ signal, remainingMs: budgetMs });
     }
 
@@ -2006,20 +2216,33 @@ export class ObsidianService {
       const last = err.cause;
       if (last instanceof McpError && last.data?.reason !== 'obsidian_timeout') throw last;
       const attempts = err.data.retryAttempts;
-      throw this.#timeoutError('call', err, typeof attempts === 'number' ? attempts : undefined);
+      throw this.#timeoutError(
+        'call',
+        err,
+        typeof attempts === 'number' ? { retryAttempts: attempts } : undefined,
+      );
     }
   }
 
   /** The budget one call's requests share: {@link CALL_DEADLINE_MS}, or the request timeout when that is longer. */
-  get #callBudgetMs(): number {
+  get callBudgetMs(): number {
     return Math.max(CALL_DEADLINE_MS, this.#config.requestTimeoutMs);
+  }
+
+  /**
+   * What is left of `ctx`'s call budget, in ms, without arming the clock when
+   * no upstream request has started for `ctx` yet.
+   */
+  callRemainingMs(ctx: Context): number {
+    const deadline = this.#callDeadlines.get(ctx);
+    return deadline === undefined ? this.callBudgetMs : deadline - Date.now();
   }
 
   /** What is left of `ctx`'s call budget, in ms, arming it on the call's first request. */
   #callRemainingMs(ctx: Context): number {
     let deadline = this.#callDeadlines.get(ctx);
     if (deadline === undefined) {
-      deadline = Date.now() + this.#callBudgetMs;
+      deadline = Date.now() + this.callBudgetMs;
       this.#callDeadlines.set(ctx, deadline);
     }
     return deadline - Date.now();
@@ -2032,16 +2255,21 @@ export class ObsidianService {
    * tool and the resources that declare no `errors[]`, and its fix is the
    * operator's. The timer's reason and the retry expiry ride as `cause`.
    */
-  #timeoutError(bound: 'call' | 'request', cause?: unknown, retryAttempts?: number): McpError {
+  #timeoutError(
+    bound: 'call' | 'request',
+    cause?: unknown,
+    opts?: { retryAttempts?: number; timeoutMs?: number },
+  ): McpError {
+    const requestMs = opts?.timeoutMs ?? this.#config.requestTimeoutMs;
     const message =
       bound === 'request'
-        ? `The Obsidian Local REST API did not respond within ${this.#config.requestTimeoutMs / 1000} s.`
-        : `This call's requests to the Obsidian Local REST API did not finish within its ${this.#callBudgetMs / 1000} s budget.`;
+        ? `The Obsidian Local REST API did not respond within ${requestMs / 1000} s.`
+        : `This call's requests to the Obsidian Local REST API did not finish within its ${this.callBudgetMs / 1000} s budget.`;
     return timeout(
       message,
       {
         reason: 'obsidian_timeout',
-        ...(retryAttempts !== undefined ? { retryAttempts } : {}),
+        ...(opts?.retryAttempts !== undefined ? { retryAttempts: opts.retryAttempts } : {}),
         recovery: { hint: TIMEOUT_HINT },
       },
       cause === undefined ? undefined : { cause },
@@ -2335,6 +2563,17 @@ export class ObsidianService {
         if (/\binvalid-target\b/i.test(upstreamMsg)) {
           throw sectionTargetMissing();
         }
+        // Local REST API returns 400 with errorCode 40005 when the target note's
+        // existing YAML frontmatter cannot be parsed (on PATCH or document-map
+        // reads). Match on numeric errorCode alone, ahead of patchRejection, so
+        // upstream wording never shifts the classification.
+        if (body?.errorCode === 40005) {
+          throw validationError(
+            `The Local REST API could not parse the YAML frontmatter of ${display}.`,
+            data('frontmatter_invalid'),
+            { cause },
+          );
+        }
         /**
          * Every other patch refusal: the content does not fit a target that
          * exists. Each shape gets this file's own sentence, picked from the 1.x
@@ -2489,10 +2728,10 @@ export function encodeVaultPath(path: string): string {
   for (const seg of segments) {
     if (seg === '.' || seg === '..') {
       /**
-       * Recovery is written inline rather than left to the framework's
-       * contract fill: this free function is also reached from definitions
-       * that declare no `path_traversal` entry, and the guidance is the same
-       * static sentence every contract declares for it.
+       * Recovery is written inline rather than left solely to the framework's
+       * contract fill so direct service callers outside tool/resource handlers
+       * still receive the same static guidance every path-taking contract
+       * declares for `path_traversal`.
        */
       throw validationError(`Path traversal not allowed: '${path}'`, {
         path,
