@@ -16,7 +16,7 @@ import { withCaseVariantNamed } from './_shared/suggest-paths.js';
 
 export const obsidianAppendToNote = tool('obsidian_append_to_note', {
   description:
-    'Append content to a note. **Without `section`: appends to the end of the file, or creates the file if it does not exist (your content becomes the full file).** When an existing file does not end in a line break, one is inserted before your content. On a case-insensitive filesystem, a path that differs from an existing note only in letter case fails with `case_variant_exists` (`existingPath` names the note when the folder listing shows exactly one case match). With `section`: appends to the end of that heading/block/frontmatter (on Local REST API v5.0 and later, content appended to a heading is separated from the section’s existing content by a blank line, except a list item appended to a section that ends in a list and has no sub-headings, which continues that list) — use `obsidian_get_note` with `format: "document-map"` to discover available targets. Name a heading by its full `Parent::Child` path as the document map lists it, or by a bare leaf name matched at any depth. A leaf shared by several headings is rejected with `ambiguous_section`, unless one of them has no parent heading, in which case the write targets that one; a full path that occurs more than once in the note is rejected with `ambiguous_section` too. A heading append is rejected with `repeated_link_definition` when a link reference definition that repeats an earlier label sits above where its section ends (for the last section, above its heading), which makes the plugin misplace the headings below it. For block-reference targets, content is concatenated adjacent to the block line without inserting a separator — include a leading newline in `content` if you want one. Set `createTargetIfMissing` to bring the target section into existence rather than failing when it does not exist.',
+    'Append content to a note. **Without `section`: appends to the end of the file, or creates the file if it does not exist (your content becomes the full file).** When an existing file does not end in a line break, one is inserted before your content. On a case-insensitive filesystem, a path that differs from an existing note only in letter case fails with `case_variant_exists` (`existingPath` names the note when the folder listing shows exactly one case match). With `section`: appends to the end of that heading/block/frontmatter (on Local REST API v5.0 and later, content appended to a heading is separated from the section’s existing content by a blank line, except a list item appended to a section that ends in a list and has no sub-headings, which continues that list) — use `obsidian_get_note` with `format: "document-map"` to discover available targets. Name a heading by its full `Parent::Child` path as the document map lists it, or by a bare leaf name matched at any depth. A leaf shared by several headings is rejected with `ambiguous_section`, unless one of them has no parent heading, in which case the write targets that one; a full path that occurs more than once in the note — or a `createTargetIfMissing` append whose deepest existing ancestor occurs more than once — is rejected with `ambiguous_section` too. A heading append is rejected with `repeated_link_definition` when a link reference definition that repeats an earlier label sits above where its section ends (for the last section, above its heading), which makes the plugin misplace the headings below it. For block-reference targets, content is concatenated adjacent to the block line without inserting a separator — include a leading newline in `content` if you want one. Set `createTargetIfMissing` to bring the target section into existence rather than failing when it does not exist.',
   annotations: { destructiveHint: true },
   input: z.object({
     target: TargetSchema.describe('Where the note lives.'),
@@ -37,7 +37,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
     sectionTargeted: z
       .boolean()
       .describe(
-        'True when the append went to a heading/block/frontmatter section (PATCH); false for whole-file appends (POST).',
+        'True when the append targeted a heading, block, or frontmatter section; false for whole-file appends.',
       ),
     sectionTarget: z
       .string()
@@ -48,7 +48,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
     created: z
       .boolean()
       .describe(
-        'True when the whole-file append created a new file. Always false for section appends — PATCH requires the file to exist. Best-effort under concurrent writers, racy between the existence check and the write.',
+        'True when the whole-file append created a new file. Always false for section appends, which require the file to exist. Best-effort under concurrent writers, racy between the existence check and the write.',
       ),
     previousSizeInBytes: z
       .number()
@@ -81,7 +81,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
       reason: 'note_missing',
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Section append targets a path that does not resolve to an existing note (PATCH requires the file to exist).',
+      when: 'Section append targets a path that does not resolve to an existing note (section appends require the file to exist).',
       recovery:
         'Verify the path with obsidian_list_notes, or omit `section` to fall back to whole-file append (which creates the note if missing).',
     },
@@ -128,7 +128,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
       reason: 'ambiguous_section',
       thrownBy: 'service',
       code: JsonRpcErrorCode.Conflict,
-      when: 'A bare heading leaf name matches more than one heading in the note, or the resolved full heading path occurs more than once, so the append target is undetermined.',
+      when: 'A bare heading leaf name matches more than one heading in the note, the resolved full heading path occurs more than once, or `createTargetIfMissing` tries to create a heading whose deepest existing ancestor occurs more than once, so the append target is undetermined.',
       recovery:
         'Retry with a distinct full Parent::Child heading path from `candidates` on the error data; when every candidate is the same path, rename the repeated headings first.',
     },
@@ -155,6 +155,14 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
       when: 'A link reference definition that repeats a label defined earlier in the note sits above where the target heading’s section ends (for the last section, above its heading); the Local REST API’s markdown parser drops it and misplaces every heading below it, so the append would land outside the section.',
       recovery:
         'Use obsidian_replace_in_note to place the content directly, or to remove or rename the repeated definition at `line`, then retry the section append.',
+    },
+    {
+      reason: 'frontmatter_invalid',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Section append targeted a note whose existing YAML frontmatter could not be parsed by the Local REST API; the file was left untouched.',
+      recovery:
+        'Repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or rewrite the note with obsidian_write_note (overwrite: true), then retry.',
     },
     {
       reason: 'patch_rejected',
@@ -190,7 +198,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
      * presence probe and the write itself act on the same concrete file —
      * avoids re-resolving `active` / `periodic` targets across calls.
      */
-    const pathTarget = await svc.resolveTarget(ctx, input.target);
+    const pathTarget = await svc.resolveWritableTarget(ctx, input.target);
     const { path } = pathTarget;
 
     if (input.section) {

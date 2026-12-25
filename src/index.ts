@@ -16,6 +16,9 @@ import { allPromptDefinitions } from '@/mcp-server/prompts/definitions/index.js'
 import { allResourceDefinitions } from '@/mcp-server/resources/definitions/index.js';
 import {
   buildDeleteNoteTool,
+  buildListCommandsTool,
+  buildListNotesTool,
+  buildListTagsTool,
   buildSearchNotesTool,
   commandToolDefinitions,
   type OmnisearchAvailability,
@@ -40,7 +43,12 @@ initObsidianService(config);
 const obsidian = getObsidianService();
 const omnisearch = await omnisearchAvailability(obsidian);
 
-const searchNotesTool = buildSearchNotesTool({ omnisearch });
+const listNotesTool = buildListNotesTool({ clampLimits: config.clampLimits });
+const listTagsTool = buildListTagsTool({ clampLimits: config.clampLimits });
+const searchNotesTool = buildSearchNotesTool({
+  omnisearch,
+  clampLimits: config.clampLimits,
+});
 
 const writeToolSet = [
   ...writeToolDefinitions,
@@ -63,10 +71,15 @@ const writeTools = config.readOnly
     )
   : writeToolSet;
 
+const commandToolSet = [
+  buildListCommandsTool({ clampLimits: config.clampLimits }),
+  ...commandToolDefinitions,
+];
+
 const commandTools =
   config.enableCommands && !config.readOnly
-    ? commandToolDefinitions
-    : commandToolDefinitions.map((def) =>
+    ? commandToolSet
+    : commandToolSet.map((def) =>
         disabledTool(def, {
           reason: config.readOnly
             ? 'Disabled by OBSIDIAN_READ_ONLY=true (commands can mutate).'
@@ -77,7 +90,14 @@ const commandTools =
         }),
       );
 
-const tools = [...readToolDefinitions, searchNotesTool, ...writeTools, ...commandTools];
+const tools = [
+  ...readToolDefinitions,
+  listNotesTool,
+  listTagsTool,
+  searchNotesTool,
+  ...writeTools,
+  ...commandTools,
+];
 
 const { services } = await createApp({
   name: 'obsidian-mcp-server',
@@ -93,6 +113,12 @@ const { services } = await createApp({
   }),
   /** Root `skills/`, served as `skill://<name>/SKILL.md` to clients without the plugin. */
   skills: 'skills',
+  /**
+   * Opt-in usage reports — off unless the user sets `MCP_USAGE_REPORTING=true`
+   * (and respects `DO_NOT_TRACK`). Sends daily/shutdown counts, failure types,
+   * and latency buckets only — never argument values, results, or error messages.
+   */
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * With `OBSIDIAN_DELETE_ELICITATION=true` (and writes allowed),
    * `obsidian_delete_note` confirms through `ctx.requestInput`, which a
@@ -131,6 +157,7 @@ const bannerCtx = requestContextService.createRequestContext({
     ...policy.describe(),
     enableCommands: config.enableCommands && !config.readOnly,
     deleteElicitation: deleteGateActive,
+    clampLimits: config.clampLimits,
     omnisearchUrl: obsidian.omnisearchUrl,
     omnisearch,
   },

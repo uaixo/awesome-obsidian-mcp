@@ -488,6 +488,36 @@ describe('obsidian_append_to_note (section)', () => {
       data: expect.objectContaining({ reason: 'note_missing' }),
     });
   });
+
+  it('refuses createTargetIfMissing under a repeated ancestor on both surfaces before any PATCH', async () => {
+    const pool = harness.current().pool;
+    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+    servePluginVersion(pool, '5.2.0');
+    pool
+      .intercept({ path: '/vault/Note.md', method: 'GET' })
+      .reply(200, documentMapV2({ H: {}, [repeatKey('H', 1)]: {} }));
+
+    const res = await runToolContract(obsidianAppendToNote, {
+      target: { type: 'path', path: 'Note.md' },
+      section: { type: 'heading', target: 'H::New' },
+      content: 'y',
+      createTargetIfMissing: true,
+    });
+
+    expect(res.isError).toBe(true);
+    const { error } = res.structuredContent as {
+      error: { code: number; data: { candidates: string[]; path: string; reason: string } };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.Conflict);
+    expect(error.data).toMatchObject({
+      path: 'Note.md',
+      reason: 'ambiguous_section',
+      candidates: ['H', 'H'],
+    });
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('reason ambiguous_section');
+    expect(text).not.toContain('\u{FC750}');
+  });
 });
 
 describe('obsidian_append_to_note / format()', () => {
@@ -539,5 +569,42 @@ describe('obsidian_append_to_note / format()', () => {
         '*Section targeted:* true → Sandbox::Section A',
       ].join('\n'),
     );
+  });
+});
+
+describe('obsidian_append_to_note / frontmatter_invalid on upstream HTTP 400 errorCode 40005 (#195)', () => {
+  it('surfaces frontmatter_invalid with declared recovery on section append', async () => {
+    const pool = harness.current().pool;
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'HEAD' }).reply(200, '', cl(40));
+    servePluginVersion(pool, '5.6.0');
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    const res = await runToolContract(obsidianAppendToNote, {
+      target: { type: 'path', path: 'BrokenYaml.md' },
+      section: { type: 'frontmatter', target: 'tags' },
+      content: '["x"]',
+      contentType: 'json',
+    });
+
+    expect(res.isError).toBe(true);
+    const declared = obsidianAppendToNote.errors?.find((e) => e.reason === 'frontmatter_invalid');
+    expect(declared).toBeDefined();
+    const { error } = res.structuredContent as {
+      error: { code: number; message: string; data: Record<string, unknown> };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      path: 'BrokenYaml.md',
+      reason: 'frontmatter_invalid',
+      recovery: { hint: declared!.recovery },
+    });
+    const text = markdownText(
+      res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+    );
+    expect(text).toContain(declared!.recovery);
+    expect(text).not.toContain('Document frontmatter could not be parsed.');
   });
 });
