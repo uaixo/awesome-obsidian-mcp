@@ -3,16 +3,23 @@
  * `format: 'section'`. Headings are found the way the plugin's markdown-patch
  * finds them for its document map and PATCH targeting, so a section read
  * covers the span a section write edits, sliced from the note's own bytes.
- * `marked` is pinned exact to the 17.x line markdown-patch parses with:
- * `marked` 18 reads some shapes differently (a `#tag` line over `===`, a tab
- * before an ATX closing sequence, an empty `- ` item), which would split this
- * scan from the plugin's document map.
  * @module services/obsidian/section-extractor
  */
 
 import { notFound } from '@cyanheads/mcp-ts-core/errors';
-import { getDefaults, Lexer, type Token, Tokenizer, type Tokens } from 'marked';
-import { splice } from './frontmatter-ops.js';
+import type { Tokens } from 'marked';
+import { findBlock } from './block-reference.js';
+import {
+  type BodyScan,
+  type DroppedSpan,
+  lexBody,
+  normalizeLineEndings,
+  PLUGIN_FRONTMATTER,
+  pluginBody,
+  type TopLevelToken,
+  trimTrailingLineFeeds,
+} from './body-scan.js';
+import { splice } from './frontmatter-editor.js';
 import type { Within } from './patch-instruction.js';
 import type { NoteJson, SectionTarget } from './types.js';
 
@@ -24,8 +31,9 @@ export interface SectionExtraction {
   /**
    * Every full heading path the target could name, in document order: each
    * heading sharing a bare-leaf target, or each repeat of a delimited target's
-   * resolved path. Present only when more than one heading matched — the read
-   * still returns the first, so this is disclosure, not a new failure mode.
+   * resolved path. Present only when more than one heading matched — when a
+   * bare leaf also matches a top-level heading the read returns that top-level
+   * heading (its first occurrence), otherwise the first match in document order.
    */
   candidates?: string[];
   /**
@@ -53,7 +61,7 @@ export function extractSection(note: NoteJson, section: SectionTarget): SectionE
 }
 
 function extractFrontmatterField(note: NoteJson, key: string): unknown {
-  if (!(key in note.frontmatter)) {
+  if (!Object.hasOwn(note.frontmatter, key)) {
     throw notFound(`Frontmatter key '${key}' not found in ${note.path}.`, {
       path: note.path,
       key,
@@ -82,17 +90,6 @@ export interface Heading {
 }
 
 /**
- * The frontmatter block markdown-patch strips before it lexes: an opening
- * `---` line, then either a `---` line at once or YAML and a closing `---`
- * line, with CRLF, LF, or lone-CR endings. `splice` — the boundary block
- * extraction and the body-scoped writers use — also closes on a `---` with
- * more text after it on its line; the heading scan follows the plugin here so
- * its paths match the plugin's map.
- */
-const PLUGIN_FRONTMATTER =
-  /^---(?:\r\n|\r|\n)(?:---(?:\r\n|\r|\n|$)|[\s\S]*?(?:\r\n|\r|\n)---(?:\r\n|\r|\n|$))/;
-
-/**
  * Every heading in `content`, in document order, found the way the plugin's
  * markdown-patch 2.0 finds them for its document map and PATCH targeting: the
  * frontmatter-stripped body, line endings normalized, lexed with `marked`, and
@@ -108,16 +105,6 @@ export function scanHeadings(content: string): Heading[] {
     const heading = headingOf(normalized, top);
     return heading ? [{ ...heading, start: at(heading.start), end: at(heading.end) }] : [];
   });
-}
-
-/**
- * The body markdown-patch lexes — `content` past its frontmatter, line endings
- * read as `\n` — and a map from an offset in it back to `content`.
- */
-function pluginBody(content: string): { at: (offset: number) => number; normalized: string } {
-  const bodyStart = PLUGIN_FRONTMATTER.exec(content)?.[0].length ?? 0;
-  const { normalized, toOriginal } = normalizeLineEndings(content.slice(bodyStart));
-  return { normalized, at: (offset) => bodyStart + toOriginal(offset) };
 }
 
 /**
@@ -195,7 +182,7 @@ function indexHeadings(
 }
 
 /** The heading closing the section of `headings[h]`: the next one at its level or shallower. */
-function closingOf(headings: readonly Heading[], h: number): Heading | undefined {
+export function closingOf(headings: readonly Heading[], h: number): Heading | undefined {
   const heading = headings[h];
   return heading && headings.find((other, i) => i > h && other.level <= heading.level);
 }
@@ -291,10 +278,8 @@ interface HeadingWrite {
  * - a heading the note lacks, with `create`: the heading closing the section
  *   of its deepest existing ancestor, where the engines insert it — none
  *   when that section runs to the end of the note or no ancestor exists, since
- *   the engines then insert at the note's end. A path through a repeated
- *   heading resolves to a different ancestor in each engine (2.0 walks each
- *   heading's first occurrence, 1.x takes the last occurrence of the longest
- *   path the note has), so the point is the farther of their two;
+ *   the engines then insert at the note's end. (The service refuses a create
+ *   whose deepest existing ancestor repeats before calling this.)
  * - a heading the note lacks, without `create`: none, since no write goes in.
  *
  * Exact for the range each write reads: a prepend places by the section's
@@ -345,49 +330,8 @@ function writeReach(
     return block?.offset ?? (closingOf(headings, h) ?? heading).start;
   }
   if (!write.create) return;
-  const ends = [
-    firstOccurrenceAncestor(headings, write.path),
-    lastOccurrenceAncestor(paths, write.path),
-  ]
-    .map((ancestor) => (ancestor === undefined ? undefined : closingOf(headings, ancestor)?.start))
-    .filter((end) => end !== undefined);
-  return ends.length > 0 ? Math.max(...ends) : undefined;
-}
-
-/**
- * The heading markdown-patch 2.0 creates the missing heading at `path` under:
- * `path` walked from the top a segment at a time, each step taking the first
- * child of that text of the heading reached so far, until a segment names
- * none. Headings nest at most six deep, so the walk ends within seven steps
- * whatever the length of `path`.
- */
-function firstOccurrenceAncestor(headings: readonly Heading[], path: string): number | undefined {
-  const parents = headingParents(headings);
-  let reached = -1;
-  for (const segment of path.split(HEADING_DELIMITER)) {
-    const child = headings.findIndex((h, i) => parents[i] === reached && h.text === segment);
-    if (child === -1) break;
-    reached = child;
-  }
-  return reached === -1 ? undefined : reached;
-}
-
-/**
- * The heading markdown-patch 1.x creates the missing heading at `path` under:
- * the longest heading path that `path` extends by whole segments, at its last
- * occurrence — the one the 1.x map keys that path to. Each path is compared
- * once, so the search is linear in the paths' length and in `path`'s.
- */
-function lastOccurrenceAncestor(paths: readonly string[], path: string): number | undefined {
-  let found: number | undefined;
-  let length = -1;
-  paths.forEach((candidate, i) => {
-    if (candidate.length >= length && path.startsWith(`${candidate}${HEADING_DELIMITER}`)) {
-      found = i;
-      length = candidate.length;
-    }
-  });
-  return found;
+  const ancestor = deepestAncestor(paths, write.path);
+  return ancestor === undefined ? undefined : closingOf(headings, ancestor.index)?.start;
 }
 
 /**
@@ -465,242 +409,6 @@ function* containerLabels(text: string): Generator<string> {
   }
 }
 
-/** A top-level block token and its offset in the text it was lexed from. */
-interface TopLevelToken {
-  offset: number;
-  token: Token;
-}
-
-/** A top-level link reference definition `marked` reads and drops, and its offset in the text lexed. */
-interface DroppedSpan {
-  offset: number;
-  raw: string;
-}
-
-/** One lex of a body: the top-level tokens `marked` keeps, and the definitions the scan saw it drop. */
-interface BodyScan {
-  /** In order, each a definition whose label the lex had already registered. */
-  dropped: DroppedSpan[];
-  tokens: TopLevelToken[];
-}
-
-/**
- * The top-level block tokens `marked` reads in `markdown` (line endings
- * already `\n`), each with its offset — the running sum of the `raw` lengths
- * before it — and the definitions the scan dropped. Those lengths cover the
- * input except where `marked` drops a definition, so each dropped
- * definition's length joins the sum where the definition stood.
- */
-function lexBody(markdown: string): BodyScan {
-  const tokenizer = new HeadingScanTokenizer();
-  const lexer = new Lexer({ ...getDefaults(), tokenizer });
-  const { rules } = tokenizer;
-  tokenizer.rules = { ...rules, block: { ...rules.block, paragraph: PARAGRAPH } };
-  const lexed = lexer.blockTokens(markdown);
-  const dropped = tokenizer.droppedDefinitions.map(({ raw, remaining }) => ({
-    offset: markdown.length - remaining,
-    raw,
-  }));
-  const tokens: TopLevelToken[] = [];
-  let offset = 0;
-  let next = 0;
-  for (const token of lexed) {
-    for (let gap = dropped[next]; gap?.offset === offset; gap = dropped[++next]) {
-      offset += gap.raw.length;
-    }
-    tokens.push({ offset, token });
-    offset += token.raw.length;
-  }
-  return { dropped, tokens };
-}
-
-/**
- * `marked`'s GFM paragraph rule, changed in cost and not in outcome. At every
- * line a paragraph runs on to, the stock rule asks whether a table starts
- * there, and its table pattern goes on through every following row before the
- * answer comes back — a scan of the rest of the note per paragraph, so a note
- * of pipe lines over one-dash lines (`| a | b |` / `| - |`, repeated) lexes in
- * quadratic time. The rows cannot change the answer (the pattern accepts none
- * of them), so here the check ends after the header and delimiter lines.
- * Built from the stock rule's own source, so it follows the installed
- * `marked`; a source that no longer embeds the table pattern fails at load.
- */
-const PARAGRAPH = ((): RegExp => {
-  const { paragraph, table } = Lexer.rules.block.gfm;
-  /** The table pattern as `marked` embeds it: every `^` outside a class dropped. */
-  const embedded = table.source.replace(/(^|[^[])\^/g, '$1');
-  const rows = embedded.indexOf('(?:\\n((?:');
-  const bounded = `${embedded.slice(0, rows)}(?:\\n|$)`;
-  const source = paragraph.source.replace(embedded, () => bounded);
-  if (rows === -1 || source === paragraph.source) {
-    throw new Error("marked's GFM paragraph rule no longer embeds its table rule as expected.");
-  }
-  return new RegExp(source, paragraph.flags);
-})();
-
-/**
- * `marked`'s tokenizer, changed in cost and not in the top-level tokens'
- * types and extents — all the heading scan reads.
- *
- * - `table`: the GFM table rule matches every following row before it checks
- *   the header and delimiter lines, so a line that looks like a header over
- *   one that looks like a delimiter but fails the column check (`t` over `-`,
- *   `a|b` over `-`) costs a scan of the rest of the note, repeated at each
- *   such pair. The header and delimiter lines decide the outcome on their
- *   own, so the rule runs on those two lines first and on the whole source
- *   only when they pass.
- * - `blockquote`: the stock rule lexes a blockquote's content to find where
- *   it ends, and each nested level lexes it again, so `>` nested a thousand
- *   deep costs a thousand passes over every line after it. A run of lines
- *   that each open with `>` and that ends the note or meets an empty line is
- *   the whole blockquote whatever the lines hold, so its extent is known
- *   without lexing it. The token then carries no child tokens, which nothing
- *   here reads. Any other shape — a lazy continuation line — goes to the
- *   stock rule, which costs a pass per nesting level and recurses a call
- *   deeper for each, until `MAX_LAZY_QUOTE_DEPTH` stock calls are open. Past
- *   that, a blockquote takes the rule's own match as its extent, unlexed: the
- *   lines right after innermost code then join the quote where stock `marked`
- *   ends it at the code, so a paragraph there becomes part of the quote, and
- *   a setext heading's text and underline drop out of the heading scan.
- * - `list`: the stock rule fixes every item's `raw`, and the list's, before it
- *   lexes each item's content as a document of its own — one call deeper per
- *   nesting level, so a line of list markers costs time quadratic in their
- *   count and overflows the stack. That lex only fills child tokens and
- *   looseness, so it is skipped, leaving `lexer.state.top` true as the lex
- *   would. Definitions inside an item then go unregistered, as those inside
- *   an unlexed blockquote do, so a later top-level definition of the same
- *   label stays a `def` block where stock `marked` drops it.
- * - `def`: `marked` drops a top-level definition whose label is already
- *   registered but still consumes its text. Each one is recorded in
- *   `droppedDefinitions`, so the scan's offsets cover the note exactly.
- */
-class HeadingScanTokenizer extends Tokenizer {
-  /**
-   * Each top-level definition `marked` drops, in order: the length of the
-   * source left when it was read — its position counted from the end — and
-   * its text.
-   */
-  readonly droppedDefinitions: Array<{ raw: string; remaining: number }> = [];
-  /** Stock blockquote calls open on the stack; only within one does a nested lex run. */
-  #quoteDepth = 0;
-
-  override def(src: string): Tokens.Def | undefined {
-    const token = super.def(src);
-    if (token && this.#quoteDepth === 0 && this.lexer.tokens.links[token.tag]) {
-      this.droppedDefinitions.push({ raw: token.raw, remaining: src.length });
-    }
-    return token;
-  }
-
-  override list(src: string): Tokens.List | undefined {
-    const { lexer } = this;
-    const { blockTokens } = lexer;
-    lexer.blockTokens = ((_src: string, tokens: Token[] = []) => {
-      lexer.state.top = true;
-      return tokens;
-    }) as typeof blockTokens;
-    try {
-      return super.list(src);
-    } finally {
-      lexer.blockTokens = blockTokens;
-    }
-  }
-
-  override table(src: string): Tokens.Table | undefined {
-    const headerEnd = src.indexOf('\n');
-    const delimiterEnd = headerEnd === -1 ? -1 : src.indexOf('\n', headerEnd + 1);
-    if (delimiterEnd !== -1 && !super.table(src.slice(0, delimiterEnd + 1))) return;
-    return super.table(src);
-  }
-
-  override blockquote(src: string): Tokens.Blockquote | undefined {
-    const { blockquoteStart, blockquoteSetextReplace, blockquoteSetextReplace2 } = this.rules.other;
-    let end = -1;
-    let next = 0;
-    while (next < src.length) {
-      const newline = src.indexOf('\n', next);
-      const lineEnd = newline === -1 ? src.length : newline;
-      if (!blockquoteStart.test(src.slice(next, lineEnd))) break;
-      end = lineEnd;
-      next = lineEnd + 1;
-    }
-    if (end === -1) return super.blockquote(src);
-    /**
-     * A run of `>` lines that ends the note or meets an empty line is the whole
-     * blockquote: only a non-empty line can continue it lazily.
-     */
-    let raw = src.slice(0, end);
-    if (next < src.length && src[next] !== '\n') {
-      if (this.#quoteDepth < MAX_LAZY_QUOTE_DEPTH) {
-        this.#quoteDepth++;
-        try {
-          return super.blockquote(src);
-        } finally {
-          this.#quoteDepth--;
-        }
-      }
-      const cap = this.rules.block.blockquote.exec(src);
-      if (!cap) return;
-      raw = trimTrailingLineFeeds(cap[0]);
-    }
-    const text = raw
-      .replace(blockquoteSetextReplace, '\n    $1')
-      .replace(blockquoteSetextReplace2, '');
-    return { type: 'blockquote', raw, text, tokens: [] };
-  }
-}
-
-/**
- * Stock blockquote calls the scan lets open at once. Each `>` level a lazy
- * line reaches through opens one, and so does each return of a nested quote
- * after a lazy line (`> > a`, `lazy`, `> > b`, …). Below the bound a lazily
- * continued quote reads as in stock `marked`, at a cost of at most this many
- * passes over its lines; past it only the lines right after innermost code
- * read differently, joining the quote.
- */
-const MAX_LAZY_QUOTE_DEPTH = 16;
-
-/**
- * `text` with every `\r\n` and lone `\r` read as `\n` — what `marked` lexes —
- * and a map from an offset in that text back to the same position in `text`.
- * A collapsed `\r\n` maps to its `\r`.
- */
-function normalizeLineEndings(text: string): {
-  normalized: string;
-  toOriginal: (offset: number) => number;
-} {
-  /** Offsets in `normalized` of each `\n` that stands for a `\r\n`, ascending. */
-  const collapsed: number[] = [];
-  const normalized = text.replace(/\r\n?/g, (ending: string, at: number) => {
-    if (ending.length === 2) collapsed.push(at - collapsed.length);
-    return '\n';
-  });
-  return {
-    normalized,
-    toOriginal: (offset) => {
-      let lo = 0;
-      let hi = collapsed.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if ((collapsed[mid] ?? 0) < offset) lo = mid + 1;
-        else hi = mid;
-      }
-      return offset + lo;
-    },
-  };
-}
-
-/**
- * `text` less its trailing run of `\n`, as `/\n+$/` leaves it, found by a scan
- * back from the end: the regex retries at every `\n` of a run that does not
- * end the text, in time quadratic in the run.
- */
-function trimTrailingLineFeeds(text: string): string {
-  let end = text.length;
-  while (text[end - 1] === '\n') end--;
-  return text.slice(0, end);
-}
-
 /**
  * Build the full `Parent::Child` path of every heading, in document order. A
  * heading's path is its parent's path (`headingParents`) plus its own text —
@@ -709,7 +417,7 @@ function trimTrailingLineFeeds(text: string): string {
  * an empty segment (`::Request body`, `Top::::Child`), and a top-level
  * untitled heading's own path is `""`, which the map omits.
  */
-function headingPaths(headings: ReadonlyArray<Pick<Heading, 'level' | 'text'>>): string[] {
+export function headingPaths(headings: ReadonlyArray<Pick<Heading, 'level' | 'text'>>): string[] {
   const parents = headingParents(headings);
   const paths: string[] = [];
   headings.forEach(({ text }, i) => {
@@ -798,6 +506,26 @@ function cutsOf(path: string): number[] {
 }
 
 /**
+ * True when `lines[i]` is a standalone `^blockId` marker line (not indented
+ * as code, and preceded by a blank line or starting the body). Accepts lines
+ * with or without trailing `\r`.
+ */
+function isIsolatedMarkerLine(
+  lines: readonly string[],
+  i: number,
+  bodyStart: number,
+  blockId: string,
+): boolean {
+  const line = lines[i] ?? '';
+  return (
+    i >= bodyStart &&
+    line.trim() === `^${blockId}` &&
+    !/^(?: {4}|\t)/.test(line) &&
+    (i === bodyStart || (lines[i - 1] ?? '').trim() === '')
+  );
+}
+
+/**
  * True when `blockId` is referenced in `content` by an isolated marker: a
  * `^blockId` line on its own, after a blank line (or at the body's start), so
  * the parser reads it as its own paragraph and the id names the block above.
@@ -806,18 +534,10 @@ function cutsOf(path: string): number[] {
  * indented as code is not a marker.
  */
 export function isIsolatedBlockId(content: string, blockId: string): boolean {
-  const lines = content.split('\n').map((line) => line.replace(/\r$/, ''));
+  const lines = content.split('\n');
   const bodyStart = frontmatterEndLine(content);
   const inFence = computeFenceMask(lines, bodyStart);
-  const marker = `^${blockId}`;
-  return lines.some(
-    (line, i) =>
-      i >= bodyStart &&
-      !inFence[i] &&
-      line.trim() === marker &&
-      !/^(?: {4}|\t)/.test(line) &&
-      (i === bodyStart || (lines[i - 1] ?? '').trim() === ''),
-  );
+  return lines.some((_, i) => !inFence[i] && isIsolatedMarkerLine(lines, i, bodyStart, blockId));
 }
 
 /** The `#` run opening a top-level ATX heading in a markdown fragment. */
@@ -893,18 +613,20 @@ function walkSegments(headings: readonly Heading[], parts: readonly string[]): n
 }
 
 /**
- * Match a heading by "::"-delimited hierarchy. A target carrying the delimiter
- * resolves by exact full path first, so every document-map locator reads back
- * as itself; failing that, the segments walk the hierarchy, which lets a path
- * that skips a level (`Top::Child` for `Top::::Child`) still resolve. Empty
- * segments are kept — they name untitled headings. A single-segment target
- * matches a leaf at any depth and resolves to the first such heading.
+ * Match a heading by "::"-delimited hierarchy or bare leaf name. Every target
+ * resolves by exact full path first — so every document-map locator reads back
+ * as itself and a bare leaf matching a top-level heading reads that top-level
+ * heading (matching the write-side `#expandHeadingLeaf` rule); failing that,
+ * the segments walk the hierarchy, which matches a bare leaf to the first
+ * nested heading in document order and lets a delimited path that skips an
+ * untitled level (`Top::Child` for `Top::::Child`) still resolve. Empty
+ * segments are kept — they name untitled headings.
  *
  * The resolution is reported back in `sectionTarget`. When the read could have
- * meant another heading, `candidates` lists every full path it could name: for
- * a bare leaf, each heading sharing that text; for a delimited target, each
- * occurrence of the resolved path when that path repeats in the note. Which
- * heading wins never changes.
+ * meant another heading, `candidates` lists every full path it could name in
+ * document order: for a bare leaf, each heading sharing that text; for a
+ * delimited target, each occurrence of the resolved path when that path
+ * repeats in the note.
  */
 function extractHeading(content: string, target: string): SectionExtraction {
   const parts = target.split(HEADING_DELIMITER).map((p) => p.trim());
@@ -917,7 +639,7 @@ function extractHeading(content: string, target: string): SectionExtraction {
   const headings = scanHeadings(content);
   const paths = headingPaths(headings);
 
-  const exact = qualified ? paths.indexOf(parts.join(HEADING_DELIMITER)) : -1;
+  const exact = paths.indexOf(parts.join(HEADING_DELIMITER));
   const matched = exact >= 0 ? exact : walkSegments(headings, parts);
   const hit = headings[matched];
   const resolved = paths[matched];
@@ -925,8 +647,7 @@ function extractHeading(content: string, target: string): SectionExtraction {
     throw notFound(`Heading '${target}' not found.`, { target });
   }
 
-  // Slice from the matched heading to the next heading at the same or shallower level.
-  const end = headings.find((h, i) => i > matched && h.level <= hit.level);
+  const end = closingOf(headings, matched);
   const candidates = qualified
     ? paths.filter((p) => p === resolved)
     : paths.filter((_, i) => headings[i]?.text === leaf);
@@ -939,48 +660,14 @@ function extractHeading(content: string, target: string): SectionExtraction {
 }
 
 /**
- * Match a block by its `^blockId` reference. Returns the line containing the
- * reference plus any preceding lines belonging to the same paragraph (until a
- * blank line or a heading line — a setext underline, an untitled heading).
+ * The block `blockId` names (`findBlock`) through the end of the ID's line, as
+ * the note has it. A CRLF line keeps its `\r`.
  */
 function extractBlock(content: string, blockId: string): string {
-  const lines = content.split('\n');
-  const bodyStart = frontmatterEndLine(content);
-  const inFence = computeFenceMask(lines, bodyStart);
-  const isHeading = headingLineMask(content, lines);
-  const escaped = blockId.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-  const ref = new RegExp(`(^|\\s)\\^${escaped}\\s*$`);
-  for (let i = bodyStart; i < lines.length; i++) {
-    if (inFence[i]) continue;
-    if (ref.test(lines[i] ?? '')) {
-      let start = i;
-      while (start > bodyStart) {
-        const prev = lines[start - 1] ?? '';
-        if (prev.trim() === '' || isHeading[start - 1]) break;
-        start--;
-      }
-      return lines.slice(start, i + 1).join('\n');
-    }
-  }
-  throw notFound(`Block reference '^${blockId}' not found.`, { blockId });
-}
-
-/**
- * Mark the indices of `lines` (`content` split on `\n`) that a heading
- * occupies: an ATX heading's line, or a setext heading's text lines and
- * underline.
- */
-function headingLineMask(content: string, lines: readonly string[]): boolean[] {
-  const headings = scanHeadings(content);
-  let h = 0;
-  let lineStart = 0;
-  return lines.map((line) => {
-    const lineEnd = lineStart + line.length;
-    while ((headings[h]?.end ?? Number.POSITIVE_INFINITY) <= lineStart) h++;
-    const onHeading = (headings[h]?.start ?? Number.POSITIVE_INFINITY) <= lineEnd;
-    lineStart = lineEnd + 1;
-    return onHeading;
-  });
+  const block = findBlock(content, blockId);
+  if (!block) throw notFound(`Block reference '^${blockId}' not found.`, { blockId });
+  const { start, lineEnd } = block;
+  return content.slice(start, content.startsWith('\r\n', lineEnd) ? lineEnd + 1 : lineEnd);
 }
 
 /**
@@ -1000,11 +687,12 @@ function frontmatterEndLine(content: string): number {
   if (!hasFrontmatter) return 0;
   /**
    * `content === raw + body`, so the newlines inside `raw` count the lines it
-   * owns. A `raw` that ends mid-line shares that line with the body's first
-   * bytes; skip it rather than scan a line the fence starts.
+   * owns. A `raw` with no line break at its end is the whole note, and its last
+   * line is the fence. One that ends in a lone CR shares its last LF line with
+   * the body, so that line is still scanned.
    */
   const consumed = raw.split('\n').length - 1;
-  return raw.endsWith('\n') ? consumed : consumed + 1;
+  return /[\r\n]$/.test(raw) ? consumed : consumed + 1;
 }
 
 /**

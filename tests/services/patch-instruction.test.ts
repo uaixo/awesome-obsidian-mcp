@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   canonicalContent,
   flattenDocumentMap,
+  flattenHeadingTreeEntries,
   hasIntegerKey,
   inNoteOrder,
   isIntegerKey,
@@ -179,18 +180,8 @@ describe('v2Instruction', () => {
     expect(v2Instruction(write({ target: '::A::B::C' }), 'x').target).toEqual(['', 'A', 'B', 'C']);
   });
 
-  it.each(['block', 'frontmatter'] as const)('keeps a %s target as a string', (targetType) => {
-    expect(v2Instruction(write({ targetType, target: 'a::b' }), 'x').target).toBe('a::b');
-  });
-
-  it('parses a JSON frontmatter value and keeps a markdown one as text', () => {
-    const fm = write({ targetType: 'frontmatter', target: 'k', operation: 'replace' });
-    expect(v2Instruction({ ...fm, contentType: 'json' }, '[1,"a",null]').value).toEqual([
-      1,
-      'a',
-      null,
-    ]);
-    expect(v2Instruction(fm, '[1]').value).toBe('[1]');
+  it('keeps a block target as a string', () => {
+    expect(v2Instruction(write({ targetType: 'block', target: 'a::b' }), 'x').target).toBe('a::b');
   });
 
   it('wraps an all-string array as one table row and leaves any other JSON array as written', () => {
@@ -203,8 +194,13 @@ describe('v2Instruction', () => {
 
   it('rejects `json` content that does not parse', () => {
     expect(() =>
-      v2Instruction(write({ targetType: 'frontmatter', contentType: 'json' }), '{nope'),
-    ).toThrow(expect.objectContaining({ code: JsonRpcErrorCode.ValidationError }));
+      v2Instruction(write({ targetType: 'block', contentType: 'json' }), '{nope'),
+    ).toThrow(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.ValidationError,
+        data: expect.objectContaining({ reason: 'json_invalid' }),
+      }),
+    );
   });
 
   /** A `within` splice is literal: the builder supplies the line break on the side facing the list. */
@@ -241,6 +237,23 @@ describe('v2Instruction', () => {
       );
       expect(out).not.toHaveProperty('createTargetIfMissing');
       expect(out).not.toHaveProperty('rejectIfContentPreexists');
+    });
+
+    it('uses headingTarget override on both plain and `within` heading writes, ignored for non-headings', () => {
+      const wire = [repeatKey('H', 1), 'Sub'];
+      expect(v2Instruction(write({ target: 'H::Sub' }), 'y', undefined, wire).target).toEqual(wire);
+      expect(v2Instruction(write({ target: 'H::Sub' }), '- c', -1, wire)).toEqual({
+        targetType: 'heading',
+        target: wire,
+        operation: 'append',
+        scope: 'content',
+        within: -1,
+        content: '\n- c',
+        rejectIfContentPreexists: true,
+      });
+      expect(
+        v2Instruction(write({ targetType: 'block', target: 'b1' }), 'x', undefined, wire).target,
+      ).toBe('b1');
     });
   });
 });
@@ -437,6 +450,28 @@ describe('flattenDocumentMap', () => {
     expect(
       flattenDocumentMap({ version: 'v', frontmatterFields: [], headings, blocks: [] }).headings,
     ).toEqual(['__proto__', '__proto__::x']);
+  });
+});
+
+describe('flattenHeadingTreeEntries', () => {
+  it('pairs each stripped :: path with its raw wire-key segments across repeated and untitled ancestors', () => {
+    expect(
+      flattenHeadingTreeEntries({
+        '': {},
+        [repeatKey('', 1)]: { Sub: {} },
+        H: { Mid: {} },
+        [repeatKey('H', 1)]: { Mid: { Leaf: {} } },
+      }),
+    ).toEqual([
+      { path: '', raw: [''] },
+      { path: '', raw: [repeatKey('', 1)] },
+      { path: '::Sub', raw: [repeatKey('', 1), 'Sub'] },
+      { path: 'H', raw: ['H'] },
+      { path: 'H::Mid', raw: ['H', 'Mid'] },
+      { path: 'H', raw: [repeatKey('H', 1)] },
+      { path: 'H::Mid', raw: [repeatKey('H', 1), 'Mid'] },
+      { path: 'H::Mid::Leaf', raw: [repeatKey('H', 1), 'Mid', 'Leaf'] },
+    ]);
   });
 });
 

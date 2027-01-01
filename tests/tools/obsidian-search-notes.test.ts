@@ -1,5 +1,5 @@
 /**
- * @fileoverview Handler tests for obsidian_search_notes across all four modes,
+ * @fileoverview Handler tests for obsidian_search_notes across all three modes,
  * including cursor pagination round-trips and the Omnisearch-conditional
  * branch built via `buildSearchNotesTool({ omnisearch: 'offered' })`.
  * @module tests/tools/obsidian-search-notes.test
@@ -9,8 +9,10 @@ import { Worker } from 'node:worker_threads';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
+import { limitClampedCounter } from '@/mcp-server/tools/definitions/_shared/limit.js';
 import {
   buildSearchNotesTool,
   obsidianSearchNotes,
@@ -26,6 +28,7 @@ import { SimpleSearch } from '@/services/obsidian/simple-search.js';
 import {
   contractErrorOf,
   deepNoteFetch,
+  expectLinearCost,
   jsonLogicVault,
   makeTestConfig,
   markdownText,
@@ -279,6 +282,319 @@ describe('obsidian_search_notes / text', () => {
     expect(hit?.matches).toHaveLength(1);
     expect(hit).not.toHaveProperty('truncated');
     expect(hit).not.toHaveProperty('totalMatches');
+  });
+});
+
+/** One call through the production envelope: the result, `structuredContent`, and the `content[]` text. */
+async function searchCall(
+  tool: ReturnType<typeof buildSearchNotesTool>,
+  input: Record<string, unknown>,
+) {
+  const res = await runToolContract(tool, input as z.input<typeof tool.input>);
+  const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+  return { res, structured: res.structuredContent as Record<string, unknown>, text };
+}
+
+/** The filenames on a successful page. */
+const filesOf = (structured: Record<string, unknown>) =>
+  (structured.result as { hits: Array<{ filename: string }> }).hits.map((h) => h.filename);
+
+/** Install an unscoped vault whose every text search hits `names`; returns the queries it was sent. */
+function serveTextHits(names: readonly string[], config: Partial<ServerConfig> = {}): string[] {
+  const queries: string[] = [];
+  setObsidianService(
+    new ObsidianService(makeTestConfig(config), async (url) => {
+      const u = new URL(url);
+      if (u.pathname !== '/search/simple/') throw new Error(`unexpected ${url}`);
+      queries.push(u.searchParams.get('query') ?? '');
+      return mockResponse(
+        JSON.stringify(
+          names.map((filename) => ({
+            filename,
+            score: 0,
+            matches: [{ context: 'x', match: { start: 0, end: 1 } }],
+          })),
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }),
+  );
+  return queries;
+}
+
+/**
+ * A query with nothing to search for fails before any request. `text` mode
+ * asks its own tokenizer, which splits on spaces alone, so a tab or a
+ * no-break space is a token there; `omnisearch` mode has no use for either.
+ */
+describe('obsidian_search_notes / a query with nothing to search for', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+  });
+
+  const declaredHint = (tool: ReturnType<typeof buildSearchNotesTool>) =>
+    tool.errors!.find((e) => e.reason === 'query_required')!.recovery;
+
+  describe.each([
+    ['unscoped', {}],
+    ['under OBSIDIAN_READ_PATHS', { readPaths: ['work'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)('text mode %s', (_label, config) => {
+    it.each([
+      [undefined, undefined],
+      ['', undefined],
+      [' ', undefined],
+      ['   ', undefined],
+      ['   ', encodeCursor({ offset: 1, limit: 1 })],
+    ])('refuses %j (cursor %j) with no request', async (query, cursor) => {
+      const vault = serveVault([{ path: 'Work/a.md', content: 'a   b' }], config);
+      expect(await contractErrorOf(obsidianSearchNotes, { mode: 'text', query, cursor })).toEqual({
+        code: JsonRpcErrorCode.ValidationError,
+        message:
+          '`query` must hold at least one token to search for in text mode; it is missing, empty, or only spaces.',
+        data: {
+          mode: 'text',
+          reason: 'query_required',
+          recovery: { hint: declaredHint(obsidianSearchNotes) },
+        },
+      });
+      expect(vault.requests).toEqual([]);
+    });
+  });
+
+  it.each(['\t', '\n', '\u00a0', '\u200b', ' \t '])(
+    'searches for %j in text mode, as a character a note can hold',
+    async (query) => {
+      const queries = serveTextHits(['a.md']);
+      const { res, structured } = await searchCall(obsidianSearchNotes, { mode: 'text', query });
+      expect(res.isError).toBeFalsy();
+      expect(filesOf(structured)).toEqual(['a.md']);
+      expect(queries).toEqual([query]);
+
+      serveVault(
+        [
+          { path: 'Work/has.md', content: `a${query}b` },
+          { path: 'Work/plain.md', content: 'a b' },
+        ],
+        { readPaths: ['work'] },
+      );
+      const scoped = await searchCall(obsidianSearchNotes, { mode: 'text', query });
+      // A line feed matches every note: Obsidian searches the basename, two line feeds, then the body.
+      expect(filesOf(scoped.structured).sort()).toEqual(
+        query === '\n' ? ['Work/has.md', 'Work/plain.md'] : ['Work/has.md'],
+      );
+    },
+  );
+
+  it('ignores spaces around a query that has a token', async () => {
+    serveVault(
+      [
+        { path: 'Work/a.md', content: 'the kickoff call' },
+        { path: 'Work/b.md', content: 'the call' },
+      ],
+      { readPaths: ['work'] },
+    );
+    const bare = await searchCall(obsidianSearchNotes, { mode: 'text', query: 'kickoff' });
+    const padded = await searchCall(obsidianSearchNotes, { mode: 'text', query: '  kickoff  ' });
+    expect(filesOf(bare.structured)).toEqual(['Work/a.md']);
+    expect(padded.structured.result).toEqual(bare.structured.result);
+  });
+
+  it.each([undefined, '', '   ', '\t', '\u00a0', ' \n\t'])(
+    'refuses %j in omnisearch mode with no request',
+    async (query) => {
+      const { queries, structured, text } = await omnisearchCall(query as string, ['a.md']);
+      expect(structured.error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message:
+          '`query` must hold something to search for in omnisearch mode; it is missing or blank.',
+        data: { reason: 'query_required', recovery: { hint: declaredHint(omnisearchTool) } },
+      });
+      expect(markdownText(text)).toContain('(reason query_required');
+      expect(queries).toEqual([]);
+    },
+  );
+
+  it('sends a padded omnisearch query as written', async () => {
+    const { queries, res } = await omnisearchCall('  kickoff ', ['a.md']);
+    expect(res.isError).toBeFalsy();
+    expect(queries).toEqual(['  kickoff ']);
+  });
+
+  it('ignores `query` in jsonlogic mode, blank or not', async () => {
+    serveVault([{ path: 'a.md' }], {});
+    for (const query of ['   ', 'x']) {
+      const { structured } = await searchCall(obsidianSearchNotes, {
+        mode: 'jsonlogic',
+        logic: { var: 'path' },
+        query,
+      });
+      expect(filesOf(structured)).toEqual(['a.md']);
+    }
+  });
+});
+
+/** `pathPrefix` at the tool: the comparison itself is pinned at `pageText`. */
+describe('obsidian_search_notes / pathPrefix', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+  });
+
+  const NAMES = ['Projects/Plan.md', 'Projects-old/Plan.md', 'Inbox/a.md'];
+  const textCall = (input: Record<string, unknown>) =>
+    searchCall(obsidianSearchNotes, { mode: 'text', query: 'kickoff', ...input });
+
+  it.each(['/Projects/', 'projects\\'])('finds the folder written %j', async (pathPrefix) => {
+    serveTextHits(NAMES);
+    const { structured, text } = await textCall({ pathPrefix });
+    expect(structured.result).toMatchObject({ totalCount: 1 });
+    expect(filesOf(structured)).toEqual(['Projects/Plan.md']);
+    expect(structured).not.toHaveProperty('notice');
+    expect(text).toContain('### Projects/Plan.md');
+  });
+
+  it.each(['/', '\\', ''])('returns the whole search for %j', async (pathPrefix) => {
+    serveTextHits(NAMES);
+    const all = await textCall({});
+    const rooted = await textCall({ pathPrefix });
+    expect(filesOf(all.structured)).toEqual(NAMES);
+    expect(rooted.structured).toEqual(all.structured);
+  });
+
+  it.each(['.', '..', './Projects/', 'Projects/..', 'a/./b', '..\\Projects'])(
+    'fails %j with path_traversal and no request',
+    async (pathPrefix) => {
+      const declared = obsidianSearchNotes.errors!.find((e) => e.reason === 'path_traversal')!;
+      for (const config of [{}, { readPaths: ['projects'] }]) {
+        const vault = serveVault([{ path: 'Projects/Plan.md', content: 'kickoff' }], config);
+        const { structured, text } = await textCall({ pathPrefix });
+        expect(structured.error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { pathPrefix, reason: 'path_traversal', recovery: { hint: declared.recovery } },
+        });
+        expect(markdownText(text)).toContain('(reason path_traversal');
+        expect(vault.requests).toEqual([]);
+      }
+    },
+  );
+
+  it.each(['...', 'v1.', '.obsidian/'])(
+    'searches under %j, which has no dot segment',
+    async (p) => {
+      const queries = serveTextHits(NAMES);
+      expect((await textCall({ pathPrefix: p })).res.isError).toBeFalsy();
+      expect(queries).toEqual(['kickoff']);
+    },
+  );
+
+  it.each(['../x', 'Projects/'])('refuses %j outside text mode as a mode error', async (p) => {
+    for (const [tool, input] of [
+      [obsidianSearchNotes, { mode: 'jsonlogic', logic: { var: 'path' } }],
+      [omnisearchTool, { mode: 'omnisearch', query: '   ' }],
+    ] as const) {
+      const { structured } = await searchCall(tool, { ...input, pathPrefix: p });
+      expect(structured.error).toMatchObject({ data: { reason: 'path_prefix_invalid_mode' } });
+    }
+  });
+
+  it.each([
+    [
+      3,
+      'No matches for `kickoff` under prefix `Nope/`, but 3 notes elsewhere match. Drop `pathPrefix` to see them, or check the folder name with obsidian_list_notes.',
+    ],
+    [
+      1,
+      'No matches for `kickoff` under prefix `Nope/`, but 1 note elsewhere matches. Drop `pathPrefix` to see it, or check the folder name with obsidian_list_notes.',
+    ],
+    [
+      0,
+      'No matches for `kickoff` under prefix `Nope/`. Try broader terms, a different mode, or check that the path/filter is correct.',
+    ],
+  ])('says how many notes match outside an empty prefix: %i', async (count, notice) => {
+    serveTextHits(NAMES.slice(0, count));
+    const { structured, text } = await textCall({ pathPrefix: 'Nope/' });
+    expect(structured).toEqual({
+      result: { mode: 'text', hits: [], totalCount: 0, limit: 50 },
+      effectiveQuery: 'kickoff',
+      notice,
+    });
+    expect(text).toContain(notice);
+  });
+
+  it('joins the count to the clamp notice, and drops `cursor` too when one was sent', async () => {
+    serveTextHits(NAMES);
+    const { structured, text } = await textCall({
+      pathPrefix: 'Nope/',
+      limit: 750,
+      cursor: encodeCursor({ offset: 5, limit: 5 }),
+    });
+    expect(structured.notice).toMatch(/750/);
+    expect(structured.notice).toContain(
+      'but 3 notes elsewhere match. Drop `pathPrefix` and `cursor` to see them,',
+    );
+    expect(text).toContain(structured.notice);
+    serveTextHits(NAMES);
+    const followed = await textCall({ limit: 750 });
+    expect(filesOf(followed.structured)).toEqual(NAMES);
+  });
+
+  it.each([
+    ['OBSIDIAN_READ_PATHS', { readPaths: ['work', 'inbox'] }],
+    ['OBSIDIAN_DENY_PATHS', { denyPaths: ['private'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)(
+    'answers alike for a denied folder and one that does not exist under %s',
+    async (_label, config) => {
+      serveVault(
+        [
+          { path: 'Work/a.md', content: 'kickoff' },
+          { path: 'Inbox/b.md', content: 'kickoff' },
+          { path: 'Private/c.md', content: 'kickoff' },
+        ],
+        config,
+      );
+      const denied = await textCall({ pathPrefix: 'Private/' });
+      const absent = await textCall({ pathPrefix: 'Phantom/' });
+      expect(denied.structured.notice).toContain('but 2 notes elsewhere match.');
+      expect(JSON.stringify(denied.structured).replaceAll('Private/', 'Phantom/')).toBe(
+        JSON.stringify(absent.structured),
+      );
+      expect(denied.text.replaceAll('Private/', 'Phantom/')).toBe(absent.text);
+      // The count is the one the same search gives without the prefix.
+      expect((await textCall({})).structured.result).toMatchObject({ totalCount: 2 });
+    },
+  );
+
+  it.each([
+    ['unscoped', {}],
+    ['under a read scope', { readPaths: ['projects', 'inbox'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)(
+    'pages on under another spelling of the prefix, %s',
+    async (label, config) => {
+      const files = Array.from({ length: 5 }, (_, i) => `Projects/n${i}.md`);
+      const notes = [...files, 'Inbox/a.md'];
+      if (label === 'unscoped') serveTextHits(notes);
+      else
+        serveVault(
+          notes.map((path) => ({ path, content: 'kickoff' })),
+          config,
+        );
+      const first = await textCall({ pathPrefix: 'Projects/', limit: 2 });
+      const { nextCursor } = first.structured.result as { nextCursor: string };
+      const rest = await textCall({ pathPrefix: '/PROJECTS\\\\', limit: 9, cursor: nextCursor });
+      expect([...filesOf(first.structured), ...filesOf(rest.structured)]).toEqual(files);
+      // A position with a walk this process never stored, as one issued before a restart holds.
+      const stale = Buffer.from(
+        '{"offset":2,"limit":2,"walk":"5f0c8b1e-6f0a-4e0e-9a51-0d5b6a3f7c11"}',
+      ).toString('base64url');
+      const resumed = await textCall({ pathPrefix: 'projects', cursor: stale });
+      expect(filesOf(resumed.structured)).toEqual(files.slice(2, 4));
+    },
+  );
+
+  it('describes the forms it accepts and the filter it is', () => {
+    const description = obsidianSearchNotes.input.shape.pathPrefix.description ?? '';
+    expect(description).toContain('does not narrow the search itself');
+    expect(description).toMatch(/letter case/i);
+    expect(description).toContain('`Projects/` leaves out `Projects-old/`');
   });
 });
 
@@ -772,12 +1088,13 @@ describe('obsidian_search_notes / format()', () => {
           },
         ],
         totalCount: 1,
+        limit: 50,
       },
     });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toBe(
       [
-        '**Search (text) — 1 on this page · 1 total**',
+        '**Search (text) — 1 on this page · 1 total · limit=50**',
         '',
         '### A.md',
         'match at context[0–1] · subject[0–1]',
@@ -794,12 +1111,13 @@ describe('obsidian_search_notes / format()', () => {
         mode: 'jsonlogic',
         hits: [{ filename: 'A.md', result: { mtime: 1 } }],
         totalCount: 1,
+        limit: 50,
       },
     });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toBe(
       [
-        '**Search (jsonlogic) — 1 on this page · 1 total**',
+        '**Search (jsonlogic) — 1 on this page · 1 total · limit=50**',
         '',
         '### A.md',
         'result:',
@@ -830,6 +1148,7 @@ describe('obsidian_search_notes / format()', () => {
           },
         ],
         totalCount: 1,
+        limit: 50,
       },
     });
     const text = (blocks[0] as { text: string }).text;
@@ -843,6 +1162,7 @@ describe('obsidian_search_notes / format()', () => {
         mode: 'text',
         hits: [],
         totalCount: 200,
+        limit: 50,
         nextCursor: 'opaque-token',
       },
     });
@@ -850,6 +1170,7 @@ describe('obsidian_search_notes / format()', () => {
     expect(text).toContain('more available');
     expect(text).toContain('opaque-token');
     expect(text).toContain('200 total');
+    expect(text).toContain('limit=50');
   });
 
   it('renders omnisearch hits with score, foundWords, match offsets, and a fenced excerpt', () => {
@@ -867,6 +1188,7 @@ describe('obsidian_search_notes / format()', () => {
           },
         ],
         totalCount: 1,
+        limit: 50,
         truncated: false,
       },
     });
@@ -878,7 +1200,7 @@ describe('obsidian_search_notes / format()', () => {
      */
     expect(text).toBe(
       [
-        '**Search (omnisearch) — 1 on this page · 1 total**',
+        '**Search (omnisearch) — 1 on this page · 1 total · limit=50**',
         '',
         '### Projects/Note A.md (score: 7.42)',
         '**Matched:** `match`',
@@ -898,14 +1220,17 @@ describe('obsidian_search_notes / format()', () => {
           mode: 'omnisearch',
           hits: [],
           totalCount: 0,
+          limit: 50,
           truncated: true,
           truncatedReason: reason,
         },
       });
       expect((blocks[0] as { text: string }).text).toBe(
-        ['**Search (omnisearch) — 0 on this page · 0 total**', OMNISEARCH_LINES[reason], ''].join(
-          '\n',
-        ),
+        [
+          '**Search (omnisearch) — 0 on this page · 0 total · limit=50**',
+          OMNISEARCH_LINES[reason],
+          '',
+        ].join('\n'),
       );
     },
   );
@@ -1088,6 +1413,7 @@ describe('obsidian_search_notes / text under a read scope', () => {
       result: {
         mode: 'text',
         totalCount: 1,
+        limit: 50,
         hits: [
           {
             filename: 'Work/plan.md',
@@ -1180,6 +1506,16 @@ async function jsonLogicCall(logic: Record<string, unknown>, cursor?: string) {
   return { res, structured: res.structuredContent as Record<string, unknown>, text };
 }
 
+/** The backlink query the `link_fields_unavailable` recovery prints, as its JSON text. */
+function backlinkRecipe(): string {
+  const { recovery } = obsidianSearchNotes.errors!.find(
+    (e) => e.reason === 'link_fields_unavailable',
+  )!;
+  const recipe = /`(\{"regexp": \[.*?\]\})`/.exec(recovery)?.[1];
+  if (!recipe) throw new Error(`no backlink recipe in: ${recovery}`);
+  return recipe;
+}
+
 /** The position a page cursor carries. */
 const decodeCursor = (cursor: string): unknown =>
   JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
@@ -1245,20 +1581,29 @@ describe('obsidian_search_notes / jsonlogic under OBSIDIAN_READ_PATHS', () => {
     },
   );
 
-  it('gives the link_fields_unavailable recovery the backlinks recipe the `logic` field documents', () => {
-    const recipeOf = (text: string) => {
-      const recipe = /`(\{"regexp": \[.*?\]\})`/.exec(text)?.[1];
-      if (!recipe) throw new Error(`no backlinks recipe in: ${text}`);
-      return (JSON.parse(recipe) as { regexp: [string, unknown] }).regexp;
-    };
-    const declared = obsidianSearchNotes.errors!.find(
-      (e) => e.reason === 'link_fields_unavailable',
-    )!;
-    expect(recipeOf(declared.recovery)).toEqual(
-      recipeOf(obsidianSearchNotes.input.shape.logic.description ?? ''),
-    );
-    expect(declared.recovery).toContain('`obsidian_get_note` with `includeLinks: true`');
-  });
+  it.each([
+    ['OBSIDIAN_READ_PATHS', { readPaths: ['work'] }],
+    ['OBSIDIAN_DENY_PATHS', { denyPaths: ['private'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)(
+    'finds the readable notes that link a note by the backlink recipe as printed, under %s',
+    async (_label, config) => {
+      serveVault(
+        [
+          { path: 'Work/plain.md', content: 'see [[Target Note]]' },
+          { path: 'Work/folder.md', content: '| [[Sub/Target Note\\|a]] |' },
+          { path: 'Work/other.md', content: '[[My Target Note]] [t](Target%20Note.md)' },
+          { path: 'Private/p.md', content: '[[Target Note]]' },
+        ],
+        config,
+      );
+      const { structured, text } = await search(JSON.parse(backlinkRecipe()));
+      expect(hitsOf(structured).map((h) => h.filename)).toEqual([
+        'Work/plain.md',
+        'Work/folder.md',
+      ]);
+      expect(text).not.toMatch(/private/i);
+    },
+  );
 
   it('hands back the whole note context with no out-of-scope path and no link field in it', async () => {
     serve();
@@ -1479,7 +1824,7 @@ describe('obsidian_search_notes / scoped jsonlogic paged walks', () => {
     expect([first, second, third].map((p) => p.page.totalCount)).toEqual([120, 120, 120]);
     expect(third.page.nextCursor).toBeUndefined();
     expect(second.text).toContain(
-      '**Search (jsonlogic) — 50 on this page · 120 total · more available**',
+      '**Search (jsonlogic) — 50 on this page · 120 total · limit=50 · more available**',
     );
     expect(second.text).toContain(`_Next page cursor: \`${second.page.nextCursor}\`_`);
     expect(second.text).toContain('### Work/n050.md');
@@ -1493,7 +1838,7 @@ describe('obsidian_search_notes / scoped jsonlogic paged walks', () => {
     const pastEnd = Buffer.from(JSON.stringify({ ...position, offset: 120 })).toString('base64url');
     const requests = vault.requests.length;
     const page = await pageOf(tree, pastEnd);
-    expect(page.page).toEqual({ mode: 'jsonlogic', hits: [], totalCount: 120 });
+    expect(page.page).toEqual({ mode: 'jsonlogic', hits: [], totalCount: 120, limit: 50 });
     expect(vault.requests).toHaveLength(requests);
   });
 
@@ -1709,7 +2054,7 @@ describe('obsidian_search_notes / scoped text paged walks', () => {
       expect(second.page.hits[0]).toMatchObject({ truncated: true, totalMatches: 3 });
       expect(second.page.hits[0]?.matches).toHaveLength(2);
       expect(second.text).toContain(
-        '**Search (text) — 50 on this page · 120 total · more available**',
+        '**Search (text) — 50 on this page · 120 total · limit=50 · more available**',
       );
       expect(second.text).toContain(`_Next page cursor: \`${second.page.nextCursor}\`_`);
       expect(second.text).toContain('### Work/n060.md — truncated, showing first 2 of 3 locations');
@@ -1823,7 +2168,7 @@ describe('obsidian_search_notes / scoped text paged walks', () => {
     const second = await textPage({ ...X, pathPrefix: 'Work/n0' }, first.page.nextCursor);
     expect(second.files).toEqual(WORK.slice(50, 100));
     const other = await textPage({ ...X, pathPrefix: 'Work/n1' }, first.page.nextCursor);
-    expect(other.page).toEqual({ mode: 'text', hits: [], totalCount: 20 });
+    expect(other.page).toEqual({ mode: 'text', hits: [], totalCount: 20, limit: 50 });
     expect(vault.requests).toHaveLength(requests);
   });
 
@@ -2013,6 +2358,7 @@ describe('obsidian_search_notes / scoped jsonlogic failures the server raises', 
       mode: 'jsonlogic',
       hits: [{ filename: 'Work/a.md', result: 'Work/a.md' }],
       totalCount: 1,
+      limit: 50,
     });
   });
 
@@ -2072,40 +2418,106 @@ describe('obsidian_search_notes / jsonlogic operator-order guidance', () => {
     expect(modeDescription).toMatch(/\[PATTERN, VALUE\]/);
   });
 
-  it('documents a backlinks example on the `logic` field', () => {
+  it('points the `logic` field to obsidian_get_note for the links of one note', () => {
     const logicDescription = obsidianSearchNotes.input.shape.logic.description ?? '';
-    expect(logicDescription).toMatch(/backlink/i);
-    // The wikilink-opening pattern must sit in the PATTERN slot, with
-    // `content` as the VALUE it is tested against.
-    expect(logicDescription).toMatch(/"regexp"\s*:\s*\[\s*"/);
-    expect(logicDescription).toMatch(/\{\s*"var"\s*:\s*"content"\s*\}\s*\]/);
+    expect(logicDescription).toContain(
+      'For the links into and out of one note, call `obsidian_get_note` with `format: "full"` and `includeLinks: true`',
+    );
+    expect(logicDescription).not.toContain('"regexp"');
+    expect(logicDescription).not.toContain('Target Note');
+  });
+
+  it('says on the `logic` field how a note with unparseable frontmatter is searched', () => {
+    expect(obsidianSearchNotes.input.shape.logic.description).toContain(
+      "A note whose frontmatter isn't valid YAML is searched as if it had no properties.",
+    );
   });
 
   /**
-   * The documented recipe, run as the regex a caller would send, against the
-   * forms Obsidian indexes as a link to `Target Note`. `\|` is the only way to
-   * alias a link inside a table cell; `\#` is no escape, so `[[Target Note\#H]]`
-   * links to `Target Note\`, not to `Target Note`.
+   * The printed recipe, run as the regex a caller would send, against links as
+   * notes write them. `\|` is the only way to alias a link inside a table
+   * cell; `\#` is no escape, so `[[Target Note\#H]]` links to `Target Note\`.
    */
-  it('documents a backlinks recipe that matches every form Obsidian links', () => {
-    const logicDescription = obsidianSearchNotes.input.shape.logic.description ?? '';
-    const recipe = /`(\{"regexp": \[.*?\]\})`/.exec(logicDescription)?.[1];
-    if (!recipe) throw new Error('backlinks recipe not found in the `logic` description');
-    const [pattern] = (JSON.parse(recipe) as { regexp: [string, unknown] }).regexp;
+  describe('the backlink recipe', () => {
+    const [pattern, value] = (JSON.parse(backlinkRecipe()) as { regexp: [string, unknown] }).regexp;
     const backlink = new RegExp(pattern);
 
-    for (const body of [
-      'See [[Target Note]].',
-      'See [[Target Note|alias]].',
-      'See [[Target Note#Heading]].',
-      '| [[Target Note\\|alias]] |',
+    it('tests the note body, pattern first', () => {
+      expect(pattern).toBe('\\[\\[([^[\\]|#\\n]*/)?Target Note(\\.md)?(\\\\?\\||#|\\]\\])');
+      expect(value).toEqual({ var: 'content' });
+    });
+
+    it.each([
+      '[[Target Note]]',
+      '[[Target Note|alias]]',
+      '[[Target Note#Heading]]',
+      '![[Target Note]]',
+      '![[Target Note#^b]]',
       '![[Target Note\\|embed]]',
-    ]) {
-      expect(backlink.test(body), body).toBe(true);
-    }
-    for (const body of ['See [[Target Notes]].', 'See [[Target Note\\#Heading]].']) {
-      expect(backlink.test(body), body).toBe(false);
-    }
+      '[[Sub/Target Note]]',
+      '[[Deep/Er/Target Note]]',
+      '[[../Sub/Target Note]]',
+      '[[/Target Note]]',
+      '[[Target Note.md]]',
+      '[[Sub/Target Note.md#H|x]]',
+      '| [[Sub/Target Note\\|a]] |',
+      '[[ open [[Target Note]]',
+      '[[ open\n\n[[Sub/Target Note]]',
+    ])('matches %j', (body) => {
+      expect(backlink.test(`See ${body}.`)).toBe(true);
+    });
+
+    it.each([
+      '[[Target Note Extended]]',
+      '[[Target Notes]]',
+      '[[My Target Note]]',
+      '[[Sub/My Target Note]]',
+      '[[Other#Target Note]]',
+      '[[Other#Sub/Target Note]]',
+      '[[Other|Target Note]]',
+      '[[Other|Sub/Target Note]]',
+      '[[Target Note/Inner]]',
+      '[[Target Note\\#H]]',
+      '[[Target Note.mdx]]',
+      '[[ open\n\ndocs/Target Note]]',
+      '[[Other]] docs/Target Note]]',
+      '[t](Sub/Target%20Note.md)',
+      '[[target note]]',
+      'Target Note',
+    ])('leaves out %j', (body) => {
+      expect(backlink.test(`See ${body}.`)).toBe(false);
+    });
+
+    it.each([
+      ['unclosed links', '[[a '],
+      ['bare openers', '['],
+      ['folders that never end', '[[a/'],
+      ['repeated names in one link', 'Target Note/'],
+    ])('scans %s in linear time', async (_label, unit) => {
+      await expectLinearCost(
+        (size) => `[[${unit.repeat(Math.ceil(size / unit.length))}`,
+        (body) => backlink.test(body),
+      );
+    });
+
+    it('comes with what it misses and how to write the name', () => {
+      const { recovery } = obsidianSearchNotes.errors!.find(
+        (e) => e.reason === 'link_fields_unavailable',
+      )!;
+      expect(recovery).toContain('in any folder');
+      expect(recovery).toMatch(/case-sensitive/);
+      expect(recovery).toMatch(/Markdown links/);
+      expect(recovery).toMatch(/escape regex characters/i);
+      expect(recovery).toContain(
+        '`obsidian_get_note` with `format: "full"` and `includeLinks: true`',
+      );
+      // The escape it shows, read from the JSON it is written in, matches that name alone.
+      const escaped = /`(C[^`]*)`, written/.exec(recovery)?.[1];
+      const name = JSON.parse(`"${escaped}"`) as string;
+      const link = new RegExp(pattern.replace('Target Note', name));
+      expect(link.test('[[Sub/C++]]')).toBe(true);
+      expect(link.test('[[CC]]')).toBe(false);
+    });
   });
 
   it('does not claim backlinks lack an upstream source', () => {
@@ -2376,6 +2788,7 @@ describe('obsidian_search_notes / format() cannot be broken out of by upstream t
             },
           ],
           totalCount: 1,
+          limit: 50,
         },
       })[0] as { text: string }
     ).text;
@@ -2406,6 +2819,7 @@ describe('obsidian_search_notes / format() cannot be broken out of by upstream t
             },
           ],
           totalCount: 1,
+          limit: 50,
           truncated: false,
         },
       })[0] as { text: string }
@@ -2440,6 +2854,7 @@ describe('obsidian_search_notes / format() cannot be broken out of by upstream t
             },
           ],
           totalCount: 1,
+          limit: 50,
         },
       })[0] as { text: string }
     ).text;
@@ -2456,6 +2871,7 @@ describe('obsidian_search_notes / format() cannot be broken out of by upstream t
           mode: 'jsonlogic',
           hits: [{ filename: 'A.md', result: payload }],
           totalCount: 1,
+          limit: 50,
         },
       })[0] as { text: string }
     ).text;
@@ -2513,7 +2929,7 @@ describe('obsidian_search_notes / context_length_too_large', () => {
     // Each match costs about 150 characters beside its window, so a common
     // token can fail at any window; the hint must not promise otherwise.
     expect(declaredRecovery).toMatch(/common token/);
-    expect(declaredRecovery).toContain('`contextLength` 0');
+    expect(declaredRecovery).toContain('`contextLength` 1');
     const declared = obsidianSearchNotes.errors!.find(
       (e) => e.reason === 'context_length_too_large',
     );
@@ -2548,5 +2964,684 @@ describe('obsidian_search_notes / context_length_too_large', () => {
     );
     expect(err?.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(err?.data?.reason).toBeUndefined();
+  });
+});
+
+describe('obsidian_search_notes / #180 caller-sized pages, clamping, and cursor guards', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('rejects a malformed cursor in omnisearch mode before making any upstream request', async () => {
+    let requests = 0;
+    setObsidianService(
+      new ObsidianService(makeTestConfig(), async () => {
+        requests++;
+        return mockResponse('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+      }),
+    );
+
+    const err = await contractErrorOf(omnisearchTool, {
+      mode: 'omnisearch',
+      query: 'deploy',
+      cursor: 'not-a-cursor',
+    });
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+    expect(requests).toBe(0);
+  });
+
+  it('rejects cross-tool cursors (list_notes, list_tags) in all three modes with 0 upstream requests', async () => {
+    let requests = 0;
+    setObsidianService(
+      new ObsidianService(makeTestConfig(), async () => {
+        requests++;
+        return mockResponse('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+      }),
+    );
+
+    const listTagsCursor = encodeCursor({ offset: 5, limit: 5, tool: 'list_tags' });
+    const listNotesCursor = encodeCursor({
+      offset: 5,
+      limit: 5,
+      tool: 'list_notes',
+      root: '',
+      depth: 2,
+      frames: [{ d: '', dp: 1 }],
+    });
+
+    for (const cursor of [listTagsCursor, listNotesCursor]) {
+      for (const input of [
+        { mode: 'text' as const, query: 'x', cursor },
+        { mode: 'jsonlogic' as const, logic: { var: 'path' }, cursor },
+        { mode: 'omnisearch' as const, query: 'x', cursor },
+      ]) {
+        const err = await contractErrorOf(omnisearchTool, input);
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_cursor' },
+        });
+      }
+    }
+    expect(requests).toBe(0);
+  });
+
+  it('honors limit inheritance, explicit limit overrides (including default 50), exact-multiple final page, and echoes result.limit across text, jsonlogic, and omnisearch', async () => {
+    const manyText = Array.from({ length: 10 }, (_, i) => ({
+      filename: `n${i}.md`,
+      matches: [{ context: 'x', match: { start: 0, end: 1 } }],
+    }));
+    for (let i = 0; i < 4; i++) {
+      harness
+        .current()
+        .pool.intercept({
+          path: (p) => (p as string).startsWith('/search/simple/'),
+          method: 'POST',
+        })
+        .reply(200, manyText);
+    }
+
+    // Page 1: limit 4 -> 4 hits, nextCursor set
+    const p1 = await runToolContract(obsidianSearchNotes, { mode: 'text', query: 'x', limit: 4 });
+    expect(p1.isError).toBeFalsy();
+    const r1 = (
+      p1.structuredContent as {
+        result: {
+          hits: Array<{ filename: string }>;
+          limit: number;
+          nextCursor?: string;
+          totalCount: number;
+        };
+      }
+    ).result;
+    expect(r1.limit).toBe(4);
+    expect(r1.hits.map((h) => h.filename)).toEqual(['n0.md', 'n1.md', 'n2.md', 'n3.md']);
+    expect(r1.nextCursor).toEqual(expect.any(String));
+    const t1 = p1.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(t1).toContain('limit=4');
+
+    // Page 2: omit limit -> inherits cursor limit 4 -> [n4..n7]
+    const p2 = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      cursor: r1.nextCursor,
+    });
+    const r2 = (p2.structuredContent as { result: typeof r1 }).result;
+    expect(r2.limit).toBe(4);
+    expect(r2.hits.map((h) => h.filename)).toEqual(['n4.md', 'n5.md', 'n6.md', 'n7.md']);
+    expect(r2.nextCursor).toEqual(expect.any(String));
+
+    // Page 3: explicit override limit 2 lands on exact boundary (offset 8 + limit 2 === 10) -> no nextCursor
+    const p3 = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      cursor: r2.nextCursor,
+      limit: 2,
+    });
+    const r3 = (p3.structuredContent as { result: typeof r1 }).result;
+    expect(r3.limit).toBe(2);
+    expect(r3.hits.map((h) => h.filename)).toEqual(['n8.md', 'n9.md']);
+    expect(r3.nextCursor).toBeUndefined();
+
+    // Explicit override with default 50 overrides cursor's limit (4) on page 2.
+    const pOverride = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      cursor: r1.nextCursor,
+      limit: 50,
+    });
+    const rOverride = (pOverride.structuredContent as { result: typeof r1 }).result;
+    expect(rOverride.limit).toBe(50);
+    expect(rOverride.hits.map((h) => h.filename)).toEqual([
+      'n4.md',
+      'n5.md',
+      'n6.md',
+      'n7.md',
+      'n8.md',
+      'n9.md',
+    ]);
+    expect(rOverride.nextCursor).toBeUndefined();
+
+    // Omnisearch paging with caller limit=3 + continuation override limit=4.
+    const omniHits = Array.from({ length: 7 }, (_, i) => ({
+      basename: `o${i}`,
+      excerpt: `ex ${i}`,
+      foundWords: ['x'],
+      matches: [],
+      path: `o${i}.md`,
+      score: 10 - i,
+    }));
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search?q='), method: 'GET' })
+      .reply(200, omniHits);
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search?q='), method: 'GET' })
+      .reply(200, omniHits);
+    const o1 = await runToolContract(omnisearchTool, { mode: 'omnisearch', query: 'x', limit: 3 });
+    const or1 = (o1.structuredContent as { result: typeof r1 }).result;
+    expect(or1.limit).toBe(3);
+    expect(or1.hits).toHaveLength(3);
+    expect(or1.nextCursor).toEqual(expect.any(String));
+    const o2 = await runToolContract(omnisearchTool, {
+      mode: 'omnisearch',
+      query: 'x',
+      cursor: or1.nextCursor,
+      limit: 4,
+    });
+    const or2 = (o2.structuredContent as { result: typeof r1 }).result;
+    expect(or2.limit).toBe(4);
+    expect(or2.hits.map((h) => h.filename)).toEqual(['o3.md', 'o4.md', 'o5.md', 'o6.md']);
+    expect(or2.nextCursor).toBeUndefined();
+
+    // JSONLogic paging with caller limit=2 + inherited limit=2.
+    const jlHits = Array.from({ length: 4 }, (_, i) => ({ filename: `j${i}.md`, result: true }));
+    harness.current().pool.intercept({ path: '/search/', method: 'POST' }).reply(200, jlHits);
+    harness.current().pool.intercept({ path: '/search/', method: 'POST' }).reply(200, jlHits);
+    const j1 = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { var: 'path' },
+      limit: 2,
+    });
+    const jr1 = (j1.structuredContent as { result: typeof r1 }).result;
+    expect(jr1.limit).toBe(2);
+    expect(jr1.hits.map((h) => h.filename)).toEqual(['j0.md', 'j1.md']);
+    const j2 = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { var: 'path' },
+      cursor: jr1.nextCursor,
+    });
+    const jr2 = (j2.structuredContent as { result: typeof r1 }).result;
+    expect(jr2.limit).toBe(2);
+    expect(jr2.hits.map((h) => h.filename)).toEqual(['j2.md', 'j3.md']);
+    expect(jr2.nextCursor).toBeUndefined();
+  });
+
+  it('passes offset + appliedLimit as pageEnd to scoped walks and reuses the stored walk across varying limits with 0 extra upstream requests', async () => {
+    const notes: VaultNote[] = Array.from({ length: 12 }, (_, i) => ({
+      path: `Work/n${String(i).padStart(2, '0')}.md`,
+      content: 'needle here',
+    }));
+    const vault = jsonLogicVault(notes);
+    setObsidianService(
+      new ObsidianService(makeTestConfig({ readPaths: ['work'] }), vault.fetchImpl),
+    );
+    const pagedText = vi.spyOn(getObsidianService(), 'pageText');
+    const pagedLogic = vi.spyOn(getObsidianService(), 'pageJsonLogic');
+
+    // Text mode: limit=12 fits all 12 -> pageEnd=12 -> no walk stored.
+    const fitText = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'needle',
+      limit: 12,
+    });
+    expect(fitText.isError).toBeFalsy();
+    expect(pagedText).toHaveBeenCalledWith(expect.anything(), expect.anything(), undefined, 12);
+    expect(await pagedText.mock.results[0]?.value).not.toHaveProperty('walk');
+
+    // Text mode: limit=4 -> pageEnd=4 -> stores walk; page 2 with limit=5 reuses stored walk (0 extra requests).
+    const before = vault.requests.length;
+    const tp1 = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'needle',
+      limit: 4,
+    });
+    const afterPage1 = vault.requests.length;
+    expect(afterPage1 - before).toBe(1 + notes.length);
+    const tr1 = (tp1.structuredContent as { result: { nextCursor?: string; limit: number } })
+      .result;
+    const tp2 = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'needle',
+      cursor: tr1.nextCursor,
+      limit: 5,
+    });
+    expect(vault.requests.length).toBe(afterPage1);
+    const tr2 = (
+      tp2.structuredContent as {
+        result: { hits: Array<{ filename: string }>; limit: number; nextCursor?: string };
+      }
+    ).result;
+    expect(tr2.limit).toBe(5);
+    expect(tr2.hits).toHaveLength(5);
+    expect(pagedText).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.any(String),
+      9,
+    );
+
+    // JSONLogic mode: limit=5 -> pageEnd=5 -> stores walk; page 2 with limit=7 reuses stored walk (0 extra requests).
+    const beforeJl = vault.requests.length;
+    const jp1 = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { in: ['needle', { var: 'content' }] },
+      limit: 5,
+    });
+    const afterJl1 = vault.requests.length;
+    expect(afterJl1 - beforeJl).toBe(1 + notes.length);
+    const jr1 = (jp1.structuredContent as { result: { nextCursor?: string } }).result;
+    const jp2 = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { in: ['needle', { var: 'content' }] },
+      cursor: jr1.nextCursor,
+      limit: 7,
+    });
+    expect(vault.requests.length).toBe(afterJl1);
+    const jr2 = (
+      jp2.structuredContent as {
+        result: { hits: unknown[]; limit: number; nextCursor?: string };
+      }
+    ).result;
+    expect(jr2.limit).toBe(7);
+    expect(jr2.hits).toHaveLength(7);
+    expect(jr2.nextCursor).toBeUndefined();
+    expect(pagedLogic).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.any(String),
+      12,
+    );
+  });
+
+  it('clamps limit above 500 with composed notice and counter when clampLimits is true, and rejects when clampLimits is false', async () => {
+    const counterSpy = vi.spyOn(limitClampedCounter, 'add');
+
+    // Empty search + over-cap limit: clamp notice composes with empty-result notice.
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search/simple/'), method: 'POST' })
+      .reply(200, []);
+    const res = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'missing',
+      limit: 750,
+    });
+    expect(res.isError).toBeFalsy();
+    const structured = res.structuredContent as {
+      result: { limit: number; hits: unknown[] };
+      notice?: string;
+    };
+    expect(structured.result.limit).toBe(500);
+    expect(structured.notice).toContain('750');
+    expect(structured.notice).toContain('500');
+    expect(structured.notice).toContain('No matches for');
+    expect(counterSpy).toHaveBeenCalledWith(1, { 'mcp.tool.name': 'obsidian_search_notes' });
+
+    // Strict mode (OBSIDIAN_CLAMP_LIMITS=false) rejects limit=501 with 0 upstream requests.
+    const strict = buildSearchNotesTool({ omnisearch: 'unreachable', clampLimits: false });
+    let requests = 0;
+    setObsidianService(
+      new ObsidianService(makeTestConfig(), async () => {
+        requests++;
+        return mockResponse('[]', { status: 200 });
+      }),
+    );
+    const rejected = await runToolContract(strict, { mode: 'text', query: 'x', limit: 501 });
+    expect(rejected.isError).toBe(true);
+    expect(requests).toBe(0);
+  });
+});
+
+describe('obsidian_search_notes / #190 past-end page notice and #191 blank cursor', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+    vi.restoreAllMocks();
+  });
+
+  const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+    res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+  it('emits a past-end notice (not "No matches") on both surfaces across unscoped text, jsonlogic, and omnisearch', async () => {
+    const pastCursor = encodeCursor({ offset: 5, limit: 5 });
+
+    // Unscoped text (totalCount: 1, offset: 5)
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search/simple/'), method: 'POST' })
+      .reply(200, [
+        {
+          filename: 'README.md',
+          matches: [{ match: { start: 0, end: 3 }, context: 'foo bar' }],
+        },
+      ]);
+    const textRes = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'foo',
+      cursor: pastCursor,
+    });
+    expect(textRes.isError).toBeFalsy();
+    const textStructured = textRes.structuredContent as {
+      result: { mode: string; hits: unknown[]; totalCount: number; limit: number };
+      notice?: string;
+    };
+    expect(textStructured.result).toEqual({ mode: 'text', hits: [], totalCount: 1, limit: 5 });
+    expect(textStructured.notice).toContain('offset 5');
+    expect(textStructured.notice).toContain('1');
+    expect(textStructured.notice).toMatch(/omit `cursor`/i);
+    expect(textStructured.notice).not.toMatch(/No matches/i);
+    const textRendered = textOf(textRes);
+    expect(textRendered).toContain('offset 5');
+    expect(textRendered).toMatch(/omit `cursor`/i);
+    expect(textRendered).not.toMatch(/No matches/i);
+
+    // Unscoped jsonlogic (totalCount: 1, offset: 5)
+    harness
+      .current()
+      .pool.intercept({ path: '/search/', method: 'POST' })
+      .reply(200, [{ filename: 'README.md', result: true }]);
+    const jlRes = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { '==': [{ var: 'path' }, 'README.md'] },
+      cursor: pastCursor,
+    });
+    expect(jlRes.isError).toBeFalsy();
+    const jlStructured = jlRes.structuredContent as typeof textStructured;
+    expect(jlStructured.result).toEqual({ mode: 'jsonlogic', hits: [], totalCount: 1, limit: 5 });
+    expect(jlStructured.notice).toContain('offset 5');
+    expect(jlStructured.notice).toContain('1');
+    expect(jlStructured.notice).toMatch(/omit `cursor`/i);
+    expect(jlStructured.notice).not.toMatch(/No matches/i);
+    expect(textOf(jlRes)).toContain('offset 5');
+    expect(textOf(jlRes)).not.toMatch(/No matches/i);
+
+    // Unscoped omnisearch (totalCount: 2, offset: 5)
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search?q='), method: 'GET' })
+      .reply(200, [
+        { basename: 'a', excerpt: 'foo', foundWords: ['foo'], matches: [], path: 'a.md', score: 5 },
+        { basename: 'b', excerpt: 'foo', foundWords: ['foo'], matches: [], path: 'b.md', score: 3 },
+      ]);
+    const omniRes = await runToolContract(omnisearchTool, {
+      mode: 'omnisearch',
+      query: 'foo',
+      cursor: pastCursor,
+    });
+    expect(omniRes.isError).toBeFalsy();
+    const omniStructured = omniRes.structuredContent as typeof textStructured;
+    expect(omniStructured.result).toMatchObject({
+      mode: 'omnisearch',
+      hits: [],
+      totalCount: 2,
+      limit: 5,
+    });
+    expect(omniStructured.notice).toContain('offset 5');
+    expect(omniStructured.notice).toContain('2');
+    expect(omniStructured.notice).toMatch(/omit `cursor`/i);
+    expect(omniStructured.notice).not.toMatch(/No Omnisearch matches/i);
+    expect(textOf(omniRes)).toContain('offset 5');
+    expect(textOf(omniRes)).not.toMatch(/No Omnisearch matches/i);
+  });
+
+  it('emits a past-end notice on scoped text and jsonlogic walks (readPaths and denyPaths) with 0 extra requests on stored walks', async () => {
+    const notes: VaultNote[] = [
+      { path: 'Work/a.md', content: 'needle alpha' },
+      { path: 'Work/b.md', content: 'needle beta' },
+      { path: 'Private/c.md', content: 'needle secret' },
+    ];
+    const vault = jsonLogicVault(notes);
+    setObsidianService(
+      new ObsidianService(
+        makeTestConfig({ readPaths: ['work'], denyPaths: ['private'] }),
+        vault.fetchImpl,
+      ),
+    );
+
+    // Scoped text: page 1 with limit 1 stores the walk; past-end cursor reuses it with 0 extra requests.
+    const tp1 = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'needle',
+      limit: 1,
+    });
+    const tCursor = (tp1.structuredContent as { result: { nextCursor: string } }).result.nextCursor;
+    const tDecoded = JSON.parse(Buffer.from(tCursor, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    const tPast = encodeCursor({ ...tDecoded, offset: 2, limit: 1 });
+    const reqsBeforeTextPast = vault.requests.length;
+    const tpPast = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'needle',
+      cursor: tPast,
+    });
+    expect(vault.requests.length).toBe(reqsBeforeTextPast);
+    const tPastStructured = tpPast.structuredContent as {
+      result: { hits: unknown[]; totalCount: number; limit: number };
+      notice?: string;
+    };
+    expect(tPastStructured.result).toMatchObject({ hits: [], totalCount: 2, limit: 1 });
+    expect(tPastStructured.notice).toContain('offset 2');
+    expect(tPastStructured.notice).toContain('2');
+    expect(tPastStructured.notice).toMatch(/omit `cursor`/i);
+    expect(tPastStructured.notice).not.toMatch(/No matches/i);
+    expect(textOf(tpPast)).toContain('offset 2');
+
+    // Scoped jsonlogic: page 1 with limit 1 stores the walk; past-end cursor reuses it with 0 extra requests.
+    const jp1 = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { in: ['needle', { var: 'content' }] },
+      limit: 1,
+    });
+    const jCursor = (jp1.structuredContent as { result: { nextCursor: string } }).result.nextCursor;
+    const jDecoded = JSON.parse(Buffer.from(jCursor, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    const jPast = encodeCursor({ ...jDecoded, offset: 5, limit: 1 });
+    const reqsBeforeJlPast = vault.requests.length;
+    const jpPast = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { in: ['needle', { var: 'content' }] },
+      cursor: jPast,
+    });
+    expect(vault.requests.length).toBe(reqsBeforeJlPast);
+    const jPastStructured = jpPast.structuredContent as typeof tPastStructured;
+    expect(jPastStructured.result).toMatchObject({ hits: [], totalCount: 2, limit: 1 });
+    expect(jPastStructured.notice).toContain('offset 5');
+    expect(jPastStructured.notice).toContain('2');
+    expect(jPastStructured.notice).toMatch(/omit `cursor`/i);
+    expect(jPastStructured.notice).not.toMatch(/No matches/i);
+    expect(textOf(jpPast)).toContain('offset 5');
+  });
+
+  it('composes clamp notice with past-end notice on both surfaces', async () => {
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search/simple/'), method: 'POST' })
+      .reply(200, [{ filename: 'a.md', matches: [{ match: { start: 0, end: 1 }, context: 'x' }] }]);
+    const pastCursor = encodeCursor({ offset: 5, limit: 5 });
+    const res = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      cursor: pastCursor,
+      limit: 750,
+    });
+    expect(res.isError).toBeFalsy();
+    const s = res.structuredContent as {
+      result: { limit: number; totalCount: number };
+      notice?: string;
+    };
+    expect(s.result.limit).toBe(500);
+    expect(s.result.totalCount).toBe(1);
+    expect(s.notice).toContain('750');
+    expect(s.notice).toContain('500');
+    expect(s.notice).toContain('offset 5');
+    expect(s.notice).toMatch(/omit `cursor`/i);
+    expect(textOf(res)).toContain('750');
+    expect(textOf(res)).toContain('offset 5');
+  });
+
+  it('keeps each mode "No matches..." notice when totalCount === 0 (even with non-zero cursor offset)', async () => {
+    const pastCursor = encodeCursor({ offset: 5, limit: 5 });
+
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search/simple/'), method: 'POST' })
+      .reply(200, []);
+    const textEmpty = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'absent',
+      cursor: pastCursor,
+    });
+    expect((textEmpty.structuredContent as { notice?: string }).notice).toContain(
+      'No matches for `absent`',
+    );
+
+    harness.current().pool.intercept({ path: '/search/', method: 'POST' }).reply(200, []);
+    const jlEmpty = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { '==': [{ var: 'path' }, 'absent.md'] },
+      cursor: pastCursor,
+    });
+    expect((jlEmpty.structuredContent as { notice?: string }).notice).toContain(
+      'No matches for the JSONLogic predicate',
+    );
+
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search?q='), method: 'GET' })
+      .reply(200, []);
+    const omniEmpty = await runToolContract(omnisearchTool, {
+      mode: 'omnisearch',
+      query: 'absent',
+      cursor: pastCursor,
+    });
+    expect((omniEmpty.structuredContent as { notice?: string }).notice).toContain(
+      'No Omnisearch matches for `absent`',
+    );
+  });
+
+  it('describes past-end offsets in enrichment.notice and keeps cursor schema unchanged', () => {
+    const noticeDesc = obsidianSearchNotes.enrichment?.notice?.description ?? '';
+    expect(noticeDesc).toMatch(/past/i);
+    const jsonSchema = z.toJSONSchema(obsidianSearchNotes.input) as {
+      properties?: Record<string, { type?: string }>;
+      required?: string[];
+    };
+    expect(jsonSchema.properties?.cursor?.type).toBe('string');
+    expect(jsonSchema.required ?? []).not.toContain('cursor');
+  });
+
+  it('treats exact cursor: "" as unset (matching omitted cursor) while rejecting whitespace-only cursor with 0 upstream requests', async () => {
+    const hits = [
+      { filename: 'a.md', matches: [{ match: { start: 0, end: 1 }, context: 'x' }] },
+      { filename: 'b.md', matches: [{ match: { start: 0, end: 1 }, context: 'x' }] },
+    ];
+    let requests = 0;
+    setObsidianService(
+      new ObsidianService(makeTestConfig(), async () => {
+        requests++;
+        return mockResponse(JSON.stringify(hits), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const omitted = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      limit: 1,
+    });
+    const empty = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      limit: 1,
+      cursor: '',
+    });
+    expect(empty.isError).toBeFalsy();
+    expect(empty.structuredContent).toEqual(omitted.structuredContent);
+    expect(empty.content).toEqual(omitted.content);
+    expect(requests).toBe(2);
+
+    const reqsBeforeWs = requests;
+    const wsErr = await contractErrorOf(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'x',
+      cursor: '   ',
+    });
+    expect(wsErr).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+    expect(requests).toBe(reqsBeforeWs);
+  });
+
+  it('treats cursor: "" as unset on jsonlogic and omnisearch and keeps plain-position cursor behavior mid-walk', async () => {
+    harness
+      .current()
+      .pool.intercept({ path: '/search/', method: 'POST' })
+      .reply(200, [{ filename: 'a.md', result: true }]);
+    const jlEmptyCursor = await runToolContract(obsidianSearchNotes, {
+      mode: 'jsonlogic',
+      logic: { var: 'path' },
+      cursor: '',
+    });
+    expect(jlEmptyCursor.isError).toBeFalsy();
+    expect(
+      (jlEmptyCursor.structuredContent as { result: { hits: Array<{ filename: string }> } }).result
+        .hits,
+    ).toEqual([{ filename: 'a.md', result: true }]);
+
+    harness
+      .current()
+      .pool.intercept({ path: (p) => (p as string).startsWith('/search?q='), method: 'GET' })
+      .reply(200, [
+        { basename: 'a', excerpt: 'x', foundWords: ['x'], matches: [], path: 'a.md', score: 5 },
+      ]);
+    const omniEmptyCursor = await runToolContract(omnisearchTool, {
+      mode: 'omnisearch',
+      query: 'x',
+      cursor: '',
+    });
+    expect(omniEmptyCursor.isError).toBeFalsy();
+    expect(
+      (omniEmptyCursor.structuredContent as { result: { totalCount: number } }).result.totalCount,
+    ).toBe(1);
+
+    // Changing query / contextLength / maxMatchesPerHit mid-walk continues from the cursor's offset.
+    const nextCursor = encodeCursor({ offset: 1, limit: 1 });
+    harness
+      .current()
+      .pool.intercept({
+        path: (p) =>
+          (p as string).startsWith('/search/simple/') && (p as string).includes('contextLength=25'),
+        method: 'POST',
+      })
+      .reply(200, [
+        {
+          filename: 'first.md',
+          matches: [{ match: { start: 0, end: 3 }, context: 'bar' }],
+        },
+        {
+          filename: 'second.md',
+          matches: [
+            { match: { start: 0, end: 3 }, context: 'bar 1' },
+            { match: { start: 10, end: 13 }, context: 'bar 2' },
+          ],
+        },
+      ]);
+    const midWalk = await runToolContract(obsidianSearchNotes, {
+      mode: 'text',
+      query: 'bar',
+      contextLength: 25,
+      maxMatchesPerHit: 1,
+      cursor: nextCursor,
+    });
+    expect(midWalk.isError).toBeFalsy();
+    const midResult = (
+      midWalk.structuredContent as {
+        result: { hits: Array<{ filename: string; matches: unknown[]; truncated?: boolean }> };
+      }
+    ).result;
+    expect(midResult.hits).toHaveLength(1);
+    expect(midResult.hits[0]?.filename).toBe('second.md');
+    expect(midResult.hits[0]?.matches).toHaveLength(1);
+    expect(midResult.hits[0]?.truncated).toBe(true);
   });
 });

@@ -122,15 +122,17 @@ export type Within = 0 | -1;
 /**
  * The markdown-patch 2.0 instruction for a section write. `content` is the
  * payload as it should reach the engine: for a heading target, already carrying
- * section-relative heading levels (see `relativeHeadingLevels`).
+ * section-relative heading levels (see `relativeHeadingLevels`). When
+ * `headingTarget` is supplied for a heading target, it overrides
+ * `p.target.split('::')` so a path through a repeated ancestor carries the
+ * 2.0 map's raw wire-key segments (with `U+FC750` occurrence suffixes) while
+ * `p.target` stays the plain `::` locator returned to callers.
  *
- * The payload rides in the carrier the target reads. Frontmatter takes a JSON
- * `value` — the parsed literal under `contentType: "json"`, the text itself
- * otherwise, which is what the 1.x format made of a markdown body. A block
- * under `json` takes table rows as a `value`; a single row is wrapped, as 1.x
- * accepted it bare. Everything else is literal `content`. (Rows under a
- * heading have no 2.0 form and go out as 1.x — see the service's
- * `#wireFormat`.)
+ * The payload rides in the carrier the target reads. A block under `json` takes
+ * table rows as a `value`; a single row is wrapped, as 1.x accepted it bare.
+ * Everything else is literal `content`. (Rows under a heading have no 2.0 form
+ * and go out as 1.x — see the service's `#wireFormat`. A property never goes
+ * out as an instruction: the service edits it itself.)
  *
  * With `within`, a heading append or prepend addresses that one body block at
  * `content` scope instead of the section, and 2.0 splices the content at the
@@ -146,23 +148,26 @@ export function v2Instruction(
   p: PatchInstruction,
   content: string,
   within?: Within,
+  headingTarget?: readonly string[],
 ): V2Instruction {
   const json = p.contentType === 'json';
-  const payload =
-    p.targetType === 'frontmatter'
-      ? { value: json ? parseJsonContent(content) : content }
-      : json
-        ? { value: asTableRows(parseJsonContent(content)) }
-        : within === undefined
-          ? { content }
-          : {
-              scope: 'content' as const,
-              within,
-              content: within === 0 ? `${content}\n` : `\n${content}`,
-            };
+  const payload = json
+    ? { value: asTableRows(parseJsonContent(content)) }
+    : within === undefined
+      ? { content }
+      : {
+          scope: 'content' as const,
+          within,
+          content: within === 0 ? `${content}\n` : `\n${content}`,
+        };
   return {
     targetType: p.targetType,
-    target: p.targetType === 'heading' ? p.target.split(HEADING_DELIMITER) : p.target,
+    target:
+      p.targetType === 'heading'
+        ? headingTarget
+          ? [...headingTarget]
+          : p.target.split(HEADING_DELIMITER)
+        : p.target,
     operation: p.operation,
     ...payload,
     ...(p.createTargetIfMissing && within === undefined ? { createTargetIfMissing: true } : {}),
@@ -186,13 +191,14 @@ export function canonicalContent(content: string): string {
     .trimEnd();
 }
 
-function parseJsonContent(content: string): unknown {
+/** The value a write sent as `contentType: "json"` carries. Fails `json_invalid`, naming the note at `path` when it is given. */
+export function parseJsonContent(content: string, path?: string): unknown {
   try {
     return JSON.parse(content);
   } catch (cause) {
     throw validationError(
-      '`content` is not valid JSON. With `contentType: "json"`, `content` must be a JSON literal — quote a string (`"\\"draft\\""`, not `"draft"`); numbers, booleans, arrays, and objects pass as written.',
-      {},
+      '`content` is not valid JSON, so nothing was written.',
+      { ...(path === undefined ? {} : { path }), reason: 'json_invalid' },
       { cause },
     );
   }
@@ -204,8 +210,7 @@ function asTableRows(value: unknown): unknown {
 
 /** Heading content rewritten to 2.0's section-relative levels, or the heading that cannot be. */
 export type RelativeLevels =
-  | { ok: true; content: string }
-  | { ok: false; heading: string; level: number };
+  { ok: true; content: string } | { ok: false; heading: string; level: number };
 
 /**
  * Rewrite heading content from the absolute `#` levels a caller writes to the
@@ -246,17 +251,39 @@ export interface RawDocumentMapV2 {
   version: string;
 }
 
+/** One heading in a markdown-patch 2.0 tree: its plain `::` locator and its raw wire-key segments. */
+export interface HeadingTreeEntry {
+  path: string;
+  raw: string[];
+}
+
+/**
+ * Every heading in a markdown-patch 2.0 heading tree, in tree order, one entry
+ * per occurrence, pairing its plain `::`-joined path (repeat suffixes stripped)
+ * with the raw wire-key segments the tree keys it under. A top-level untitled
+ * heading has `path: ""`, and its children read `::Child`, as the 1.x map
+ * writes them.
+ */
+export function flattenHeadingTreeEntries(
+  tree: HeadingTree,
+  parent?: string,
+  rawParent: readonly string[] = [],
+): HeadingTreeEntry[] {
+  return Object.entries(tree).flatMap(([key, children]) => {
+    const text = key.replace(DUPLICATE_SUFFIX, '');
+    const path = parent === undefined ? text : `${parent}${HEADING_DELIMITER}${text}`;
+    const raw = [...rawParent, key];
+    return [{ path, raw }, ...flattenHeadingTreeEntries(children, path, raw)];
+  });
+}
+
 /**
  * Every heading in a markdown-patch 2.0 heading tree as its `::`-joined full
  * path, in tree order, one entry per occurrence. A top-level untitled heading
  * is `""`, and its children read `::Child`, as the 1.x map writes them.
  */
 export function flattenHeadingTree(tree: HeadingTree, parent?: string): string[] {
-  return Object.entries(tree).flatMap(([key, children]) => {
-    const text = key.replace(DUPLICATE_SUFFIX, '');
-    const path = parent === undefined ? text : `${parent}${HEADING_DELIMITER}${text}`;
-    return [path, ...flattenHeadingTree(children, path)];
-  });
+  return flattenHeadingTreeEntries(tree, parent).map((entry) => entry.path);
 }
 
 /**
