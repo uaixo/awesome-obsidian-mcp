@@ -11,19 +11,20 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import type { RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import {
   decodeCursor,
   encodeCursor,
   escapeMarkdownInline,
   markdown,
-  paginateArray,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getObsidianService, type ObsidianService } from '@/services/obsidian/obsidian-service.js';
+import { simpleSearchTokens } from '@/services/obsidian/simple-search.js';
+import { composeNotices, invalidCursorError, limitSchema, resolveLimit } from './_shared/limit.js';
 import { inlineCode } from './_shared/markdown.js';
+import { hasTraversalSegment } from './_shared/note-path.js';
 
-const DEFAULT_PAGE_SIZE = 50;
-const MAX_PAGE_SIZE = 200;
+const DEFAULT_SEARCH_LIMIT = 50;
+const MAX_SEARCH_LIMIT = 500;
 const DEFAULT_MATCHES_PER_HIT = 10;
 /** Omnisearch's hardwired upstream cap — pagination/limit params are ignored. */
 const OMNISEARCH_UPSTREAM_CAP = 50;
@@ -62,7 +63,7 @@ const CursorSchema = z
   .string()
   .optional()
   .describe(
-    'Opaque cursor from a prior response. Omit for the first page. Page size is server-determined; do not assume a fixed value. Under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS, later `text` and `jsonlogic` pages come from the hit list the first page computed.',
+    'Opaque cursor from a prior response. Omit for the first page. Continuation calls inherit the previous page size unless `limit` is explicitly supplied. Under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS, later `text` and `jsonlogic` pages come from the hit list the first page computed.',
   );
 
 const TextHitSchema = z
@@ -121,7 +122,7 @@ const StructuredHitSchema = z
     filename: z.string().describe('Vault-relative path of the matching note.'),
     result: z.unknown().describe('The query result for this file — shape determined by the query.'),
   })
-  .describe('A file with a structured (Dataview/JSONLogic) result value.');
+  .describe('A file with a structured (JSONLogic) result value.');
 
 const OmnisearchHitSchema = z
   .object({
@@ -161,17 +162,26 @@ const OmnisearchHitSchema = z
  * Build the `obsidian_search_notes` tool. The `omnisearch` mode is included
  * in the input/output schemas and the description only when `omnisearch` is
  * `offered`, so the LLM never sees it as an option on a deployment where it
- * can't run or is withheld. Re-probe requires a server restart.
+ * can't run or is withheld. `clampLimits` mirrors `OBSIDIAN_CLAMP_LIMITS`
+ * (default `true`): values above `MAX_SEARCH_LIMIT` clamp with a notice when
+ * true, or fail schema validation when false. Re-probe requires a server
+ * restart.
  */
-export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAvailability }) {
+export function buildSearchNotesTool({
+  omnisearch,
+  clampLimits = true,
+}: {
+  clampLimits?: boolean;
+  omnisearch: OmnisearchAvailability;
+}) {
   const omnisearchOffered = omnisearch === 'offered';
   const modeEnum = omnisearchOffered
     ? (['text', 'jsonlogic', 'omnisearch'] as const)
     : (['text', 'jsonlogic'] as const);
 
   const description = omnisearchOffered
-    ? 'Search the vault by text tokens, JSONLogic predicate, or BM25-ranked Omnisearch query. Pick the mode that matches the query shape — `omnisearch` is best for ranked relevance, typo tolerance, and PDF/OCR coverage (via the Text Extractor plugin). Results paginate via opaque cursors: omit `cursor` for the first page, then pass `nextCursor` from the prior response. Text-mode hits additionally clip per file at `maxMatchesPerHit` match locations.'
-    : 'Search the vault by text tokens or JSONLogic predicate. Pick the mode that matches the query shape. Results paginate via opaque cursors: omit `cursor` for the first page, then pass `nextCursor` from the prior response. Text-mode hits additionally clip per file at `maxMatchesPerHit` match locations.';
+    ? `Search the vault by text tokens, JSONLogic predicate, or BM25-ranked Omnisearch query. Pick the mode that matches the query shape — \`omnisearch\` is best for ranked relevance, typo tolerance, and PDF/OCR coverage (via the Text Extractor plugin). Results paginate via \`limit\` (default ${DEFAULT_SEARCH_LIMIT}, max ${MAX_SEARCH_LIMIT}) and opaque cursors: omit \`cursor\` for the first page, then pass \`nextCursor\` from the prior response. Text-mode hits additionally clip per file at \`maxMatchesPerHit\` match locations.`
+    : `Search the vault by text tokens or JSONLogic predicate. Pick the mode that matches the query shape. Results paginate via \`limit\` (default ${DEFAULT_SEARCH_LIMIT}, max ${MAX_SEARCH_LIMIT}) and opaque cursors: omit \`cursor\` for the first page, then pass \`nextCursor\` from the prior response. Text-mode hits additionally clip per file at \`maxMatchesPerHit\` match locations.`;
 
   const textModeDescription =
     '`text` splits `query` on spaces and requires every token, each matched case-insensitively as a substring of the filename or note body; a tab or line break stays part of its token. Quotes are literal characters, not a phrase operator. Each hit returns match locations with surrounding context windows; tokens that sit close together, such as the words of a phrase, share one location.';
@@ -197,7 +207,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       .record(z.string(), z.unknown())
       .optional()
       .describe(
-        'JSONLogic tree. Required for `jsonlogic` mode and ignored in every other (use `query` instead — this field must be an object, so passing a string here is rejected). `glob` and `regexp` take `[PATTERN, VALUE]` — pattern first: `{"glob": ["Projects/*.md", {"var": "path"}]}`. Backlinks ("what links here") have no dedicated tool; find them this way: `{"regexp": ["\\\\[\\\\[Target Note(\\\\\\\\?\\\\||#|\\\\]\\\\])", {"var": "content"}]}` finds every readable note whose body wikilinks or embeds `Target Note`, in plain, aliased (`|`, or the table-safe `\\|`), or section form. `obsidian_get_note` with `includeLinks: true` covers the outgoing direction.',
+        'JSONLogic tree. Required for `jsonlogic` mode and ignored in every other (use `query` instead — this field must be an object, so passing a string here is rejected). `glob` and `regexp` take `[PATTERN, VALUE]` — pattern first: `{"glob": ["Projects/*.md", {"var": "path"}]}`. A note whose frontmatter isn\'t valid YAML is searched as if it had no properties. For the links into and out of one note, call `obsidian_get_note` with `format: "full"` and `includeLinks: true` instead.',
       ),
     contextLength: z
       .number()
@@ -211,7 +221,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       .string()
       .optional()
       .describe(
-        'Filter returned filenames by prefix (text mode only, applied after matching — does not narrow the search itself).',
+        'Return only files whose vault path starts with this (text mode only, applied after matching — does not narrow the search itself). Letter case, a leading slash, and `\\` for `/` make no difference. End it with a slash to stay in one folder: `Projects/` leaves out `Projects-old/`.',
       ),
     maxMatchesPerHit: z
       .number()
@@ -221,6 +231,12 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       .describe(
         'Cap on match locations returned per file in text mode. A phrase whose tokens share one location counts once. When clipped, the hit carries `truncated: true` and `totalMatches`.',
       ),
+    limit: limitSchema({
+      defaultLimit: DEFAULT_SEARCH_LIMIT,
+      cap: MAX_SEARCH_LIMIT,
+      clampLimits,
+      description: `Maximum hits to return per page (default ${DEFAULT_SEARCH_LIMIT}, max ${MAX_SEARCH_LIMIT}${omnisearchOffered ? `; Omnisearch still returns at most ${OMNISEARCH_UPSTREAM_CAP} total upstream` : ''}). Omit on continuation calls to inherit the cursor's page size, or pass a new value to override it.${clampLimits ? ` Values above ${MAX_SEARCH_LIMIT} clamp to ${MAX_SEARCH_LIMIT} with a notice.` : ''}`,
+    }),
     cursor: CursorSchema,
   });
 
@@ -231,6 +247,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       totalCount: z
         .number()
         .describe('Total post-path-policy hit count across all pages, before pagination.'),
+      limit: z.number().describe('Page size applied to this response.'),
       nextCursor: z
         .string()
         .optional()
@@ -249,6 +266,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       totalCount: z
         .number()
         .describe('Total post-path-policy hit count across all pages, before pagination.'),
+      limit: z.number().describe('Page size applied to this response.'),
       nextCursor: z
         .string()
         .optional()
@@ -265,6 +283,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       totalCount: z
         .number()
         .describe('Total post-path-policy hit count across all pages, before pagination.'),
+      limit: z.number().describe('Page size applied to this response.'),
       nextCursor: z
         .string()
         .optional()
@@ -325,9 +344,16 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       recovery: 'Drop pathPrefix or switch mode to text for prefix filtering.',
     },
     {
+      reason: 'path_traversal',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`pathPrefix` contains a `.` or `..` segment.',
+      recovery:
+        'Write `pathPrefix` from the vault root with no `.` or `..` segments, e.g. `Projects/`, or omit it to search the whole vault.',
+    },
+    {
       reason: 'query_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: '`query` is missing in a mode that requires it: every mode but `jsonlogic`.',
+      when: '`query` is missing or blank in a mode that requires it: every mode but `jsonlogic`.',
       recovery: omnisearchOffered
         ? 'Pass `query` — space-separated tokens, all required, for text mode, or BM25 query syntax (quoted phrases, `-exclusion`, `path:` / `ext:` filters) for omnisearch.'
         : 'Pass `query` as space-separated tokens, all of which a note must contain.',
@@ -338,7 +364,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       code: JsonRpcErrorCode.ValidationError,
       when: "The matches would make a response longer than one can be, so the whole text search failed: the Local REST API runs out of string capacity serializing them, or, under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS, the readable notes' matches alone would pass the same ceiling. Each match costs its context window plus about 150 characters of offsets and framing.",
       recovery:
-        'Narrow the query so fewer notes match, and drop very common tokens: every occurrence of each token in a matching note is a match costing about 150 characters beside its window, so a token like `the` can fail even at `contextLength` 0. Lowering `contextLength` helps only while the windows, about twice `contextLength` each, dominate that cost.',
+        'Narrow the query so fewer notes match, and drop very common tokens: every occurrence of each token in a matching note is a match costing about 150 characters beside its window, so a token like `the` can fail even at `contextLength` 1. Lowering `contextLength` helps only while the windows, about twice `contextLength` each, dominate that cost.',
     },
     {
       reason: 'logic_required',
@@ -377,7 +403,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       code: JsonRpcErrorCode.ValidationError,
       when: 'With OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS set, the JSONLogic tree names `links`, `backlinks`, or `unresolvedLinks` by a fixed `var`, `missing`, or `missing_some` key. Scoped searches leave these fields out, since Obsidian resolves each link across the whole vault, notes outside the scope included; a computed key reads them as null.',
       recovery:
-        'Find backlinks by body text: `{"regexp": ["\\\\[\\\\[Target Note(\\\\\\\\?\\\\||#|\\\\]\\\\])", {"var": "content"}]}` matches every readable note that wikilinks or embeds `Target Note`. For a note\'s outgoing links, call `obsidian_get_note` with `includeLinks: true`.',
+        'Find backlinks by body text: `{"regexp": ["\\\\[\\\\[([^[\\\\]|#\\\\n]*/)?Target Note(\\\\.md)?(\\\\\\\\?\\\\||#|\\\\]\\\\])", {"var": "content"}]}` matches every readable note that wikilinks or embeds a note named `Target Note` in any folder. It is case-sensitive and does not see Markdown links such as `[text](Target%20Note.md)`. Escape regex characters in the name: `C++` becomes `C\\\\+\\\\+`, written for JSON. For a note\'s outgoing links, call `obsidian_get_note` with `format: "full"` and `includeLinks: true`.',
     },
     {
       reason: 'note_too_deep',
@@ -386,6 +412,14 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
       when: 'With OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS set, a readable note holds data, usually a frontmatter value, nested deeper than the server can hand to its evaluator (about 3,500 levels under Node, more under Bun).',
       recovery:
         'Flatten the deeply nested value, usually a frontmatter field, in the note the message names, or ask the operator to leave that note out of OBSIDIAN_READ_PATHS or add it to OBSIDIAN_DENY_PATHS; no scoped jsonlogic search runs while it is readable.',
+    },
+    {
+      reason: 'invalid_cursor',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The supplied `cursor` is malformed, tampered, or belongs to a different tool.',
+      recovery:
+        'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.',
     },
     ...(omnisearchOffered ? omnisearchErrors : []),
   ] as const;
@@ -402,7 +436,12 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
         .string()
         .optional()
         .describe('The query string as submitted (every mode but `jsonlogic`).'),
-      notice: z.string().optional().describe('Recovery guidance when the search returned no hits.'),
+      notice: z
+        .string()
+        .optional()
+        .describe(
+          'Guidance when the search returned no hits, when `cursor` is past the last hit, or when `limit` was clamped.',
+        ),
     },
     auth: ['tool:obsidian_search_notes:read'],
     errors,
@@ -416,75 +455,105 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
         });
       }
 
+      if (input.mode === 'text' && simpleSearchTokens(input.query ?? '').length === 0) {
+        throw ctx.fail(
+          'query_required',
+          '`query` must hold at least one token to search for in text mode; it is missing, empty, or only spaces.',
+          { mode: input.mode },
+        );
+      }
+      if (input.mode === 'jsonlogic' && !input.logic) {
+        throw ctx.fail(
+          'logic_required',
+          '`logic` (JSONLogic tree) is required for jsonlogic mode.',
+          { mode: input.mode },
+        );
+      }
+      if (input.mode === 'omnisearch' && !input.query?.trim()) {
+        throw ctx.fail(
+          'query_required',
+          '`query` must hold something to search for in omnisearch mode; it is missing or blank.',
+          { mode: input.mode },
+        );
+      }
+      if (input.pathPrefix && hasTraversalSegment(input.pathPrefix)) {
+        throw ctx.fail(
+          'path_traversal',
+          `\`pathPrefix\` cannot contain a \`.\` or \`..\` segment: '${input.pathPrefix}'`,
+          { pathPrefix: input.pathPrefix },
+        );
+      }
+
+      /** Decode and validate cursor once before any upstream call (omnisearch included). */
+      const cursorState = decodeSearchCursor(input.cursor, ctx);
+      const offset = cursorState?.offset ?? 0;
+      const { applied: limit, notice: clampNotice } = resolveLimit({
+        requested: input.limit,
+        cursorLimit: cursorState?.limit,
+        defaultLimit: DEFAULT_SEARCH_LIMIT,
+        cap: MAX_SEARCH_LIMIT,
+        toolName: 'obsidian_search_notes',
+        ctx,
+      });
+      const pageEnd = offset + limit;
       const policy = svc.policy;
 
       if (input.mode === 'text') {
-        if (!input.query) {
-          throw ctx.fail('query_required', '`query` is required for text mode.', {
-            mode: input.mode,
-          });
-        }
-        ctx.enrich.echo(input.query);
+        const query = input.query as string;
+        ctx.enrich.echo(query);
         const prefix = input.pathPrefix;
         const searched = await svc.pageText(
           ctx,
           {
-            query: input.query,
+            query,
             contextLength: input.contextLength,
             maxMatchesPerHit: input.maxMatchesPerHit,
             pathPrefix: prefix,
           },
-          ...cursorPage(input.cursor, ctx),
+          cursorState?.walk,
+          pageEnd,
         );
         const allowed = policy.filterReadable(searched.hits);
-        const page = paginate(allowed, input.cursor, ctx, searched.walk);
-        if (page.hits.length === 0) {
-          ctx.enrich.notice(
-            `No matches for ${inlineCode(input.query)}${prefix ? ` under prefix ${inlineCode(prefix)}` : ''}. Try broader terms, a different mode, or check that the path/filter is correct.`,
-          );
-        }
+        const page = sliceSearchPage(allowed, offset, limit, searched.walk);
+        const pageNotice = searchPageNotice(
+          page.totalCount,
+          offset,
+          emptyTextMessage(query, prefix, searched.outsidePrefix, offset),
+        );
+        const notice = composeNotices(clampNotice, pageNotice);
+        if (notice) ctx.enrich.notice(notice);
         return { result: { mode: 'text' as const, ...page } };
       }
 
       if (input.mode === 'jsonlogic') {
-        if (!input.logic) {
-          throw ctx.fail(
-            'logic_required',
-            '`logic` (JSONLogic tree) is required for jsonlogic mode.',
-            { mode: input.mode },
-          );
-        }
-        const searched = await svc.pageJsonLogic(
-          ctx,
-          input.logic,
-          ...cursorPage(input.cursor, ctx),
-        );
+        const logic = input.logic as Record<string, unknown>;
+        const searched = await svc.pageJsonLogic(ctx, logic, cursorState?.walk, pageEnd);
         const allowed = policy.filterReadable(searched.hits);
-        const page = paginate(allowed, input.cursor, ctx, searched.walk);
-        if (page.hits.length === 0) {
-          ctx.enrich.notice(
-            'No matches for the JSONLogic predicate. Verify the logic tree and field references.',
-          );
-        }
+        const page = sliceSearchPage(allowed, offset, limit, searched.walk);
+        const pageNotice = searchPageNotice(
+          page.totalCount,
+          offset,
+          'No matches for the JSONLogic predicate. Verify the logic tree and field references.',
+        );
+        const notice = composeNotices(clampNotice, pageNotice);
+        if (notice) ctx.enrich.notice(notice);
         return { result: { mode: 'jsonlogic' as const, ...page } };
       }
 
       // omnisearch — in the schema only when the mode was offered at build time.
-      if (!input.query) {
-        throw ctx.fail('query_required', '`query` is required for omnisearch mode.', {
-          mode: input.mode,
-        });
-      }
-      ctx.enrich.echo(input.query);
-      const raw = await svc.searchOmnisearch(ctx, input.query);
-      const truncatedReason = omnisearchTruncation(input.query, raw.length);
+      const query = input.query as string;
+      ctx.enrich.echo(query);
+      const raw = await svc.searchOmnisearch(ctx, query);
+      const truncatedReason = omnisearchTruncation(query, raw.length);
       const allowed = policy.filterReadable(raw);
-      const page = paginate(allowed, input.cursor, ctx);
-      if (page.hits.length === 0) {
-        ctx.enrich.notice(
-          `No Omnisearch matches for ${inlineCode(input.query)}. Try broader terms, fewer exclusions, or switch to text mode.`,
-        );
-      }
+      const page = sliceSearchPage(allowed, offset, limit);
+      const pageNotice = searchPageNotice(
+        page.totalCount,
+        offset,
+        `No Omnisearch matches for ${inlineCode(query)}. Try broader terms, fewer exclusions, or switch to text mode.`,
+      );
+      const notice = composeNotices(clampNotice, pageNotice);
+      if (notice) ctx.enrich.notice(notice);
       return {
         result: {
           mode: 'omnisearch' as const,
@@ -497,7 +566,7 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
 
     format: ({ result }) => {
       const lines: string[] = [];
-      const pageInfo = `${result.hits.length} on this page · ${result.totalCount} total`;
+      const pageInfo = `${result.hits.length} on this page · ${result.totalCount} total · limit=${result.limit}`;
       const cursorInfo = result.nextCursor ? ' · more available' : '';
       lines.push(`**Search (${result.mode}) — ${pageInfo}${cursorInfo}**`);
       if (result.mode === 'omnisearch' && result.truncatedReason) {
@@ -560,51 +629,101 @@ export function buildSearchNotesTool({ omnisearch }: { omnisearch: OmnisearchAva
  */
 export const obsidianSearchNotes = buildSearchNotesTool({ omnisearch: 'unreachable' });
 
+interface SearchCursorState {
+  limit: number;
+  offset: number;
+  walk?: string | undefined;
+}
+
 /**
- * Apply MCP-spec cursor pagination to a fully assembled, post-filter result
- * array. Returns the page's hits, the total pre-pagination count, and
- * `nextCursor` (omitted on the last page), which carries `walk` when given.
+ * Decode and validate an `obsidian_search_notes` cursor before any upstream
+ * request. Rejects malformed cursors, cross-tool cursors (carrying a `tool`
+ * discriminator from `list_notes`/`list_tags`/`list_commands`), and non-string
+ * `walk` ids as `InvalidParams` (`reason: 'invalid_cursor'`).
  */
-function paginate<T>(
-  items: T[],
+function decodeSearchCursor(
   cursor: string | undefined,
   ctx: Context,
-  walk?: string,
-): { hits: T[]; totalCount: number; nextCursor?: string } {
-  const page = paginateArray(items, cursor, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, requestContext(ctx));
-  const nextCursor =
-    page.nextCursor !== undefined && walk !== undefined
-      ? encodeCursor({ ...decodeCursor(page.nextCursor, requestContext(ctx)), walk })
-      : page.nextCursor;
+): SearchCursorState | undefined {
+  if (cursor === undefined || cursor === '') return undefined;
+  const decoded = decodeCursor(cursor, ctx);
+  if (decoded.tool !== undefined) {
+    throw invalidCursorError(cursor, 'cursor belongs to a different tool.');
+  }
+  if (decoded.walk !== undefined && typeof decoded.walk !== 'string') {
+    throw invalidCursorError(cursor, 'cursor walk reference must be a string.');
+  }
   return {
-    hits: page.items,
-    totalCount: page.totalCount ?? items.length,
+    offset: decoded.offset,
+    limit: decoded.limit,
+    walk: decoded.walk,
+  };
+}
+
+/**
+ * Slice a post-filter search hit array directly at `[offset, offset + limit]`
+ * so caller `limit` overrides take effect on continuation pages (`paginateArray`
+ * ignores caller limits past page 1). Emits `nextCursor` only when more hits
+ * follow, carrying `walk` for scoped searches.
+ */
+function sliceSearchPage<T>(
+  items: T[],
+  offset: number,
+  limit: number,
+  walk?: string,
+): { hits: T[]; limit: number; nextCursor?: string; totalCount: number } {
+  const hits = offset >= items.length ? [] : items.slice(offset, offset + limit);
+  const nextCursor =
+    offset + limit < items.length
+      ? encodeCursor({
+          offset: offset + limit,
+          limit,
+          ...(walk !== undefined ? { walk } : {}),
+        })
+      : undefined;
+  return {
+    hits,
+    totalCount: items.length,
+    limit,
     ...(nextCursor !== undefined ? { nextCursor } : {}),
   };
 }
 
 /**
- * The walk a cursor names, if any, and the index just past the page it asks
- * for, as `paginate` will slice it. A scoped search's cursor names the walk its
- * first page stored, so the later pages read that stored hit list instead of
- * searching again.
+ * Notice for an empty or past-end search page: distinguishes zero total
+ * matches (the mode's empty-result guidance) from an offset at or past the
+ * last hit (`totalCount > 0 && offset >= totalCount`).
  */
-function cursorPage(
-  cursor: string | undefined,
-  ctx: Context,
-): [walk: string | undefined, pageEnd: number] {
-  if (!cursor) return [undefined, DEFAULT_PAGE_SIZE];
-  const { offset, limit, walk } = decodeCursor(cursor, requestContext(ctx));
-  return [typeof walk === 'string' ? walk : undefined, offset + Math.min(limit, MAX_PAGE_SIZE)];
+function searchPageNotice(
+  totalCount: number,
+  offset: number,
+  emptyMessage: string,
+): string | undefined {
+  if (totalCount === 0) return emptyMessage;
+  if (offset >= totalCount) {
+    return `No hits on this page (offset ${offset} is at or past the ${totalCount} matching ${totalCount === 1 ? 'hit' : 'hits'}). Omit \`cursor\` to start from the first page.`;
+  }
+  return undefined;
 }
 
 /**
- * The `Context` → `RequestContext` cast the cursor helpers need — their
- * signatures require the index-signature shape that handler-facing `Context`
- * doesn't carry.
+ * What an empty text search says. When notes match outside `prefix`
+ * (`outsidePrefix` of them), the prefix is what emptied it, so the message
+ * gives their number and the way to them, which from a later page also means
+ * dropping the cursor.
  */
-function requestContext(ctx: Context): RequestContext {
-  return ctx as unknown as RequestContext;
+function emptyTextMessage(
+  query: string,
+  prefix: string | undefined,
+  outsidePrefix: number,
+  offset: number,
+): string {
+  const searched = `No matches for ${inlineCode(query)}${prefix ? ` under prefix ${inlineCode(prefix)}` : ''}`;
+  if (outsidePrefix === 0) {
+    return `${searched}. Try broader terms, a different mode, or check that the path/filter is correct.`;
+  }
+  const one = outsidePrefix === 1;
+  return `${searched}, but ${outsidePrefix} ${one ? 'note' : 'notes'} elsewhere ${one ? 'matches' : 'match'}. Drop \`pathPrefix\`${offset > 0 ? ' and `cursor`' : ''} to see ${one ? 'it' : 'them'}, or check the folder name with obsidian_list_notes.`;
 }
 
 /**

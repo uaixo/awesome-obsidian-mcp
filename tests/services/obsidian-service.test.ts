@@ -8,13 +8,15 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeVaultPath,
+  type ObsidianFetch,
   ObsidianService,
   trimSlashes,
 } from '@/services/obsidian/obsidian-service.js';
 import type { NoteTarget } from '@/services/obsidian/types.js';
+import { FILES, type FileName } from '../file-samples.js';
 import {
   loadCapture,
   PROBE_BODY,
@@ -40,6 +42,7 @@ import {
   setupHarness,
   type TestHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 let pool: TestHarness['pool'];
@@ -277,10 +280,10 @@ describe('ObsidianService.patchNote header building (plugin v4.x)', () => {
       return { statusCode: 200, data: '' };
     });
 
-    await service.patchNote(ctx, { type: 'path', path: 'N.md' }, 'body', {
-      operation: 'replace',
-      targetType: 'frontmatter',
-      target: 'priority',
+    await service.patchNote(ctx, { type: 'path', path: 'N.md' }, '["a","b"]', {
+      operation: 'append',
+      targetType: 'block',
+      target: 'tbl',
       contentType: 'json',
     });
 
@@ -467,6 +470,9 @@ describe('ObsidianService.patchNote heading-leaf resolution', () => {
    */
   it('skips the map fetch for block targets', async () => {
     servePluginVersion(pool, '5.2.0');
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson('N.md', 'a block ^Section A\n'));
     const patched = capturePatchTarget();
 
     await expect(
@@ -478,21 +484,6 @@ describe('ObsidianService.patchNote heading-leaf resolution', () => {
       }),
     ).resolves.toBe('Section A');
     expect(patched.seen()).toBe('Section A');
-  });
-
-  it('skips the map fetch for frontmatter targets', async () => {
-    servePluginVersion(pool, '5.2.0');
-    const patched = capturePatchTarget();
-
-    await expect(
-      service.patchNote(ctx, { type: 'path', path: 'N.md' }, '"draft"', {
-        operation: 'replace',
-        targetType: 'frontmatter',
-        target: 'status',
-        contentType: 'json',
-      }),
-    ).resolves.toBe('status');
-    expect(patched.seen()).toBe('status');
   });
 
   /**
@@ -1082,6 +1073,139 @@ describe('ObsidianService.openInUi', () => {
   });
 });
 
+describe('ObsidianService.noteExists', () => {
+  const note = { type: 'path', path: 'Notes/N.md' } as const;
+
+  it.each([
+    [200, true],
+    [404, false],
+  ])('asks the index with one bodiless request: %i is %j', async (status, exists) => {
+    const sent: unknown[] = [];
+    const svc = new ObsidianService(makeTestConfig(), async (url, init) => {
+      const { Accept } = init.headers as Record<string, string>;
+      sent.push([init.method, new URL(url).pathname, Accept]);
+      return mockResponse(null, {
+        status,
+        headers: { 'content-disposition': 'attachment; filename="Notes/N.md"' },
+      });
+    });
+
+    expect(await svc.noteExists(ctx, note)).toBe(exists);
+    expect(sent).toEqual([['HEAD', '/vault/Notes/N.md', 'application/vnd.olrapi.note+json']]);
+  });
+
+  it('reports any other status as an error, never as a missing note', async () => {
+    const svc = new ObsidianService(makeTestConfig(), async () =>
+      mockResponse(null, { status: 401 }),
+    );
+    await expect(svc.noteExists(ctx, note)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Unauthorized,
+    });
+  });
+
+  /**
+   * For a file it reads from the disk instead of the index, the plugin sets
+   * `Content-Disposition`, then fails 500 when it knows no media type for the
+   * name: `license` for `LICENSE`, `board.canvas` for `Board.canvas`.
+   */
+  it.each([
+    ['license', true, false],
+    ['Boards/board.canvas', true, false],
+    ['license', false, 'error'],
+    ['Notes/N.md', true, 'error'],
+  ] as const)('a 500 for %s, naming the file: %j, is %j', async (path, named, outcome) => {
+    const svc = new ObsidianService(makeTestConfig(), async () =>
+      mockResponse(null, {
+        status: 500,
+        headers: named ? { 'content-disposition': `attachment; filename="${path}"` } : {},
+      }),
+    );
+    const answer = svc.noteExists(ctx, { type: 'path', path });
+    if (outcome === 'error') {
+      await expect(answer).rejects.toMatchObject({ data: { status: 500 } });
+    } else {
+      expect(await answer).toBe(outcome);
+    }
+  });
+
+  it('refuses a path outside the read scope before any request', async () => {
+    let requests = 0;
+    const svc = new ObsidianService(makeTestConfig({ readPaths: ['public'] }), async () => {
+      requests++;
+      return mockResponse(null, { status: 200 });
+    });
+    await expect(svc.noteExists(ctx, note)).rejects.toMatchObject({
+      data: { reason: 'path_forbidden' },
+    });
+    expect(requests).toBe(0);
+  });
+});
+
+describe('ObsidianService — reads that return a file’s text', () => {
+  const READS = {
+    getTextNote: async (svc: ObsidianService, target: NoteTarget) =>
+      (await svc.getTextNote(createMockContext(), target)).content,
+    getTextContent: (svc: ObsidianService, target: NoteTarget) =>
+      svc.getTextContent(createMockContext(), target),
+    getDocumentMap: async (svc: ObsidianService, target: NoteTarget) => {
+      await svc.getDocumentMap(createMockContext(), target);
+      return;
+    },
+  };
+  const NAMES = Object.keys(FILES) as FileName[];
+
+  describe.each(Object.entries(READS))('%s', (_name, read) => {
+    it.each(NAMES)('%s, by path and as the active file', async (name) => {
+      const file = FILES[name];
+      const vault = installNoteVault({ [name]: file.bytes }, { active: name });
+      for (const target of [{ type: 'path', path: name }, { type: 'active' }] as const) {
+        const result = read(vault.service, target);
+        if (file.read) {
+          const text = await result;
+          // The text of a byte-order mark is left out, and U+FFFD stands for each byte that did not decode.
+          if (text !== undefined) expect(text).toBe(new TextDecoder().decode(file.bytes));
+          continue;
+        }
+        const err = await rejectionOf(result);
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data).toEqual({ path: name, reason: 'not_text' });
+      }
+    });
+  });
+
+  it('asks nothing extra of a .md note, and one raw read of any other file', async () => {
+    const vault = installNoteVault({ 'a.md': 'x\n', 'B.MD': 'x\n', 'a.csv': 'x\n' });
+    for (const path of ['a.md', 'B.MD', 'a.csv']) {
+      await vault.service.getTextNote(createMockContext(), { type: 'path', path });
+    }
+    expect(vault.log).toEqual([
+      'GET /vault/a.md',
+      'GET /vault/B.MD',
+      'GET /vault/a.csv',
+      'GET /vault/a.csv',
+    ]);
+  });
+
+  it('gates the path before the raw read', async () => {
+    const vault = installNoteVault(
+      { 'Private/r.pdf': FILES['report.pdf'].bytes },
+      { config: { readPaths: ['notes'] } },
+    );
+    for (const read of Object.values(READS)) {
+      const err = await rejectionOf(read(vault.service, { type: 'path', path: 'Private/r.pdf' }));
+      expect(err.data).toMatchObject({ reason: 'path_forbidden' });
+    }
+    expect(vault.log).toEqual([]);
+  });
+
+  it('getNoteJson and getNoteContent still answer for a PDF, which open and delete need', async () => {
+    const vault = installNoteVault({ 'r.pdf': FILES['report.pdf'].bytes });
+    const target = { type: 'path', path: 'r.pdf' } as const;
+    expect((await vault.service.getNoteJson(createMockContext(), target)).path).toBe('r.pdf');
+    expect(await vault.service.getNoteContent(createMockContext(), target)).toContain('%PDF');
+  });
+});
+
 describe('ObsidianService.tryGetSize / getSize', () => {
   it('returns the Content-Length header value on a 200 HEAD', async () => {
     pool
@@ -1202,6 +1326,17 @@ describe('ObsidianService directory guard on note reads', () => {
     );
 
     await expect(svc.tryGetSize(ctx, { type: 'path', path: 'Inbox' })).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'path_is_directory' },
+    });
+  });
+
+  it('noteExists rejects a folder instead of reporting it as a note', async () => {
+    const svc = new ObsidianService(makeTestConfig(), async () =>
+      mockResponse('', { status: 200, headers: listingHeaders }),
+    );
+
+    await expect(svc.noteExists(ctx, { type: 'path', path: 'Inbox' })).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'path_is_directory' },
     });
@@ -1477,7 +1612,7 @@ describe('ObsidianService periodic capability probe', () => {
       return { statusCode: 200, data: capabilityBody('5.0.1') };
     });
     pool
-      .intercept({ path: '/periodic/quarterly/', method: 'POST' })
+      .intercept({ path: '/periodic/quarterly/', method: 'GET' })
       .reply(400, { message: 'Specified period is not enabled', errorCode: 40000 });
 
     await expect(
@@ -1920,6 +2055,24 @@ describe('ObsidianService retry policy', () => {
       expect(attempts).toBe(2);
     });
 
+    it('noteExists (HEAD): retries on 503 then succeeds', async () => {
+      let attempts = 0;
+      pool.intercept({ path: '/vault/N.md', method: 'HEAD' }).reply(() => {
+        attempts++;
+        return { statusCode: 503 };
+      });
+      pool.intercept({ path: '/vault/N.md', method: 'HEAD' }).reply(() => {
+        attempts++;
+        return {
+          statusCode: 200,
+          responseOptions: { headers: { 'content-disposition': 'attachment' } },
+        };
+      });
+
+      expect(await service.noteExists(ctx, { type: 'path', path: 'N.md' })).toBe(true);
+      expect(attempts).toBe(2);
+    });
+
     it('getNoteContent (GET): retries on raw network errors then succeeds', async () => {
       let attempts = 0;
       pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(() => {
@@ -2094,5 +2247,244 @@ describe('ObsidianService.getDocumentMap — an active or periodic target is res
       frontmatterFields: ['status'],
     });
     expect(vault.requests).toEqual([`GET ${route}`, 'GET /', `GET /vault/${first}`]);
+  });
+});
+
+describe('ObsidianService — bounded TTL/LRU list-notes walk cache', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('stores, updates in place, isolates by key, copies arrays, deletes on completion, and clears on close()', async () => {
+    const svc = new ObsidianService(makeTestConfig());
+    const keyA = JSON.stringify(['', 2, null, null]);
+    const keyB = JSON.stringify(['Projects', 2, null, null]);
+
+    const sourceFiles = ['a.md', 'b.md'];
+    const id = svc.saveListWalk(undefined, keyA, new Map([['', sourceFiles]]));
+    expect(id).toEqual(expect.any(String));
+
+    // Mutating the caller's array after saving must not affect the cached snapshot.
+    sourceFiles.push('mutated.md');
+    expect(svc.getListWalk(id, keyA)?.get('')).toEqual(['a.md', 'b.md']);
+    // Wrong key misses without deleting the original walk.
+    expect(svc.getListWalk(id, keyB)).toBeUndefined();
+    expect(svc.getListWalk(id, keyA)?.get('')).toEqual(['a.md', 'b.md']);
+
+    // Updating the same live walk reuses the id and replaces its directory set.
+    const updatedId = svc.saveListWalk(
+      id,
+      keyA,
+      new Map([
+        ['', ['a.md', 'b.md']],
+        ['Sub', ['c.md']],
+      ]),
+    );
+    expect(updatedId).toBe(id);
+    expect(svc.getListWalk(id, keyA)?.get('Sub')).toEqual(['c.md']);
+
+    // deleteListWalk with wrong key leaves the entry intact; matching key removes it.
+    svc.deleteListWalk(id, keyB);
+    expect(svc.getListWalk(id, keyA)?.get('Sub')).toEqual(['c.md']);
+    svc.deleteListWalk(id, keyA);
+    expect(svc.getListWalk(id, keyA)).toBeUndefined();
+
+    // close() clears all cached walks.
+    const id2 = svc.saveListWalk(undefined, keyA, new Map([['', ['z.md']]]));
+    expect(svc.getListWalk(id2, keyA)?.get('')).toEqual(['z.md']);
+    await svc.close();
+    expect(svc.getListWalk(id2, keyA)).toBeUndefined();
+  });
+
+  it('expires walks after 5 minutes of inactivity and refreshes TTL on read', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse('2026-12-15T00:00:00Z'));
+
+    const svc = new ObsidianService(makeTestConfig());
+    const key = JSON.stringify(['', 1, null, null]);
+    const id = svc.saveListWalk(undefined, key, new Map([['', ['a.md']]]));
+
+    // Reading at 4 min refreshes the 5-minute TTL.
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(svc.getListWalk(id, key)?.get('')).toEqual(['a.md']);
+
+    // 4 minutes after the refresh (8 min total) it is still live.
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(svc.getListWalk(id, key)?.get('')).toEqual(['a.md']);
+
+    // Past 5 minutes of inactivity it expires.
+    vi.advanceTimersByTime(5 * 60_000 + 1);
+    expect(svc.getListWalk(id, key)).toBeUndefined();
+  });
+
+  it('enforces the 32 Mi-char budget by skipping oversized walks and evicting least recently read walks', () => {
+    const svc = new ObsidianService(makeTestConfig());
+    const key = (tag: string) => JSON.stringify([tag, 1, null, null]);
+
+    // Single walk exceeding 32 Mi chars is skipped (never unbounded memory).
+    const giant = Array.from({ length: 34 }, () => 'x'.repeat(1024 * 1024));
+    expect(svc.saveListWalk(undefined, key('giant'), new Map([['', giant]]))).toBeUndefined();
+
+    // Three 11 Mi-char walks: any two fit (22 Mi <= 32 Mi), storing the third evicts the LRU walk.
+    const chunk = Array.from({ length: 11 }, () => 'a'.repeat(1024 * 1024));
+    const walkA = svc.saveListWalk(undefined, key('A'), new Map([['', chunk]]));
+    const walkB = svc.saveListWalk(undefined, key('B'), new Map([['', chunk]]));
+    expect(walkA).toEqual(expect.any(String));
+    expect(walkB).toEqual(expect.any(String));
+
+    // Touch walkA so walkB becomes least recently read.
+    expect(svc.getListWalk(walkA, key('A'))?.get('')).toHaveLength(11);
+    const walkC = svc.saveListWalk(undefined, key('C'), new Map([['', chunk]]));
+    expect(walkC).toEqual(expect.any(String));
+
+    expect(svc.getListWalk(walkA, key('A'))?.get('')).toHaveLength(11);
+    expect(svc.getListWalk(walkC, key('C'))?.get('')).toHaveLength(11);
+    expect(svc.getListWalk(walkB, key('B'))).toBeUndefined();
+  });
+});
+
+describe('ObsidianService — write-gated target helpers (#194)', () => {
+  it('resolveWritableTarget rejects forbidden path targets with 0 upstream calls and resolves writable ones with 0 calls', async () => {
+    const requests: string[] = [];
+    const fetchImpl: ObsidianFetch = async (url, init) => {
+      requests.push(`${(init.method ?? 'GET').toUpperCase()} ${new URL(url).pathname}`);
+      return mockResponse('', { status: 200 });
+    };
+    const svc = new ObsidianService(
+      makeTestConfig({ readPaths: ['readme.md', 'work'], writePaths: ['work'] }),
+      fetchImpl,
+    );
+
+    await expect(
+      svc.resolveWritableTarget(ctx, { type: 'path', path: 'README.md' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: 'README.md',
+        op: 'write',
+        subreason: 'outside_write_paths',
+      },
+    });
+    expect(requests).toEqual([]);
+
+    const allowed = { type: 'path', path: 'Work/a.md' } as const;
+    await expect(svc.resolveWritableTarget(ctx, allowed)).resolves.toBe(allowed);
+    expect(requests).toEqual([]);
+  });
+
+  it('resolveWritableTarget gates active/periodic targets after 1 GET and names resolvedFrom on denial', async () => {
+    const deniedVault = installMovingTargetVault({
+      readPaths: ['work'],
+      writePaths: ['other'],
+    });
+    await expect(
+      deniedVault.service.resolveWritableTarget(ctx, { type: 'active' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: '(active file)',
+        op: 'write',
+        subreason: 'outside_write_paths',
+      },
+    });
+    expect(deniedVault.requests).toEqual(['GET /active/']);
+
+    const allowedVault = installMovingTargetVault({
+      readPaths: ['work'],
+      writePaths: ['work'],
+    });
+    const pinned = await allowedVault.service.resolveWritableTarget(ctx, {
+      type: 'periodic',
+      period: 'daily',
+      date: '2026-10-01',
+    });
+    expect(pinned).toEqual({
+      type: 'path',
+      path: MOVING_TARGET_NOTES.first,
+      resolvedFrom: 'daily note for 2026-10-01',
+    });
+    expect(allowedVault.requests).toEqual(['GET /periodic/daily/2026/10/01/']);
+  });
+});
+
+describe('ObsidianService — HTTP 400 errorCode 40005 frontmatter_invalid (#195)', () => {
+  it('classifies HTTP 400 errorCode 40005 as frontmatter_invalid on patchNote and getDocumentMap', async () => {
+    servePluginVersion(pool, '5.6.0');
+    pool
+      .intercept({ path: '/vault/BrokenYaml.md', method: 'GET' })
+      .reply(200, noteJson('BrokenYaml.md', '---\na: [\n---\na block ^b\n'));
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    await expect(
+      service.patchNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, 'at risk', {
+        operation: 'replace',
+        targetType: 'block',
+        target: 'b',
+      }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md', reason: 'frontmatter_invalid' },
+    });
+
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'GET' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    await expect(
+      service.getDocumentMap(ctx, { type: 'path', path: 'BrokenYaml.md' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md', reason: 'frontmatter_invalid' },
+    });
+  });
+
+  it('classifies errorCode 40005 ahead of patchRejection even when upstream wording says could not be applied', async () => {
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'POST' }).reply(400, {
+      errorCode: 40005,
+      message: 'The patch could not be applied because frontmatter failed to parse.',
+    });
+
+    await expect(
+      service.appendToNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, 'x'),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md', reason: 'frontmatter_invalid' },
+    });
+  });
+
+  it.each<[string, unknown, Record<string, string>]>([
+    [
+      'different numeric errorCode with matching message text',
+      { errorCode: 40000, message: 'Document frontmatter could not be parsed.' },
+      { 'content-type': 'application/json' },
+    ],
+    [
+      'string errorCode "40005"',
+      { errorCode: '40005', message: 'Document frontmatter could not be parsed.' },
+      { 'content-type': 'application/json' },
+    ],
+    [
+      'non-JSON plain text body',
+      'Document frontmatter could not be parsed.',
+      { 'content-type': 'text/plain' },
+    ],
+    ['malformed JSON body', '{"errorCode": 40005', { 'content-type': 'application/json' }],
+  ])('does not misfire as frontmatter_invalid on %s', async (_label, body, headers) => {
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'POST' }).reply(400, body, { headers });
+
+    const err = await service
+      .appendToNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, 'x')
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md' },
+    });
+    expect((err as { data?: { reason?: string } }).data?.reason).toBeUndefined();
   });
 });

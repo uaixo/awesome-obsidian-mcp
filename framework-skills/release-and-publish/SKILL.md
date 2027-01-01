@@ -4,7 +4,7 @@ description: >
   Ship a release end-to-end across every registry the project targets (npm, MCP Registry, GitHub Releases for `.mcpb` bundles, GHCR). Runs the final verification gate, fast-forwards `main` when the release rode a release PR, creates the annotated tag on the commit `main` now points at, pushes commits and tags, then publishes to each applicable destination. Assumes git wrapup (version bumps, changelog, commit stack — and in release PR mode, the pushed branch and open PR) is already complete — this skill is the post-wrapup merge + tag + publish workflow. Retries transient network failures on publish steps; halts with a partial-state report when retries are exhausted or the failure is terminal.
 metadata:
   author: cyanheads
-  version: "2.26"
+  version: "2.30"
   audience: external
   type: workflow
 ---
@@ -93,6 +93,8 @@ names rather than editing it by hand.
 
 Any non-zero exit → halt with the failing command's output.
 
+**If `manifest.json` exists, build and check the `.mcpb` here too**, with the archive and extraction checks of step 8. Nothing has left the machine yet, so a bad bundle is still an ordinary fix. After step 5 it needs another release. Step 8 then attaches this file.
+
 ### 3. Merge the release branch (release PR mode only)
 
 Skip when HEAD is on `main`.
@@ -122,7 +124,7 @@ If `v<version>` already exists and points at HEAD, a prior run created it — pr
 
 Write the message to a file through a quoted-delimiter heredoc and pass it with `-F`, never inline with `-m`: the body carries backticks, which a double-quoted string runs as command substitution and silently deletes, and apostrophes, which end a single-quoted string. The tag message renders as the GitHub Release body via `--notes-from-tag`. It must be structured markdown, not a flat string.
 
-**Release PR mode: the tag body is the PR body's `## Changes` bullets plus its final changelog link, verbatim** — `gh pr view <N> --json body -q .body` (`<N>` from step 1 — on `main` there is no branch for `gh` to infer it from), take the bullets under `## Changes` and the last line; drop the PR's opening theme line, `## Gates`, and the headers. That digest was authored at wrapup and reviewed on the PR; re-authoring it here would publish unreviewed words. The subject is the one part not lifted — write it fresh, per the rules below. The one addition to the digest: append ` · release PR #<N>` to that final line, so the GitHub Release points at its audit trail (GitHub autolinks the bare `#<N>`). Without a PR, author the bullets from the changelog entry at `changelog/<major.minor>.x/<version>.md` — every claim in the tag must appear in that file.
+**Release PR mode: the tag body is the PR body's `## Changes` bullets plus its final changelog link, verbatim** — `gh pr view <N> --json body -q .body` (`<N>` from step 1 — on `main` there is no branch for `gh` to infer it from), take the bullets under `## Changes` and the last non-empty line (the body can end in a blank line, so `tail -n1` returns nothing); drop the PR's opening theme line, `## Gates`, and the headers. That digest was authored at wrapup and reviewed on the PR; re-authoring it here would publish unreviewed words. The subject is the one part not lifted — write it fresh, per the rules below. The one addition to the digest: append ` · release PR #<N>` to that final line, so the GitHub Release points at its audit trail (GitHub autolinks the bare `#<N>`). Without a PR, author the bullets from the changelog entry at `changelog/<major.minor>.x/<version>.md` — every claim in the tag must appear in that file.
 
 `--cleanup=whitespace` is load-bearing. The default cleanup (`strip`) deletes `#`-leading lines as comments, so markdown headers silently vanish from the tag body. `--cleanup=verbatim` is worse: it skips end-of-message normalization, so with tag signing enabled the signature is appended flush against the message's last character — git then can't parse its own signature (the tag reads as unsigned) and the whole `-----BEGIN SSH SIGNATURE-----` block publishes verbatim into the GitHub Release body.
 
@@ -244,14 +246,13 @@ The script (`scripts/release-github.ts`) handles everything in one command:
 - Derives the tag subject via `git for-each-ref refs/tags/v<version>`
 - Validates the tag annotation (the step 4 `--check` rules)
 - Runs `gh release create v<version> --verify-tag --notes-from-tag --title "v<version>: <subject>"`
-- Attaches `dist/*.mcpb` when `manifest.json` exists (skip the `bun run bundle` step first if not already built — see below)
+- Attaches the verified `dist/*.mcpb` when `manifest.json` exists
 - On "release already exists" (re-invocation after a prior partial run): uploads/clobbers the `.mcpb` asset (if applicable) and patches the title via `gh release edit`
 
-**If `manifest.json` exists**, build the bundle first so the asset is ready:
+**If `manifest.json` exists**, these are the checks step 2 runs before anything is public; repeat them here only when the bundle was rebuilt since. Run `bun run bundle` and inspect the actual archive with `unzip -Z1 dist/<name>.mcpb` before uploading. Check the bundled dependencies against the production graph, including optional peers. A successful cleanup can leave development tools and their platform binaries in `node_modules/`. If that happens, pack from a fresh production-only staging directory and repeat the archive check. Extract the finished bundle into an empty directory outside the repository (inside it, Node finds the repository's own `node_modules` and hides a missing dependency), start its manifest entry point with the supported runtime, and call a tool that loads its runtime dependencies. A server whose startup begins a mirror sync would download and build its mirror here: start the extracted bundle in a container with no network (`docker run --rm -i --network none -v <dir>:/b <runtime image> …`) and call a tool that answers before the mirror exists.
 
 ```bash
-bun run bundle              # produces dist/<name>.mcpb (stable filename, no version)
-bun run release:github      # attach + release in one step
+bun run release:github      # attach the verified dist/<name>.mcpb
 ```
 
 The stable filename matters: it lets the README "Install in Claude Desktop" badge point at `releases/latest/download/<name>.mcpb` and always resolve to the most recent release. The `bundle` script in the templates outputs `dist/{{PACKAGE_NAME}}.mcpb` for this reason.
@@ -309,6 +310,7 @@ Confirm each published artifact is actually live — don't rely on a successful 
 - **MCP Registry**: `curl -s "https://registry.modelcontextprotocol.io/v0.1/servers/<mcpName>/versions/<version>"` — must return HTTP 200 with `server.version` matching `<version>` (`mcpName` is the `name` field from `server.json`; URL-encode `/` as `%2F`). The search endpoint (`/v0.1/servers?search=`) paginates and may not include the latest version for packages with many releases — always use the direct version lookup.
 - **GitHub Release**: `gh release view v<VERSION> -R <OWNER>/<REPO> --json assets --jq '.assets[].name'` — must list the `.mcpb` file
 - **GHCR**: `docker manifest inspect ghcr.io/<OWNER>/<REPO>:<VERSION>` — must exit 0 (resolves multi-arch OCI indexes directly with the correct media types; exits non-zero when the tag is genuinely absent)
+  - That check runs with the owner's login, so it also passes for a private package. GitHub creates every new container package private, whatever the repository's visibility, and only the owner can change that, in the browser. For a public project, repeat the check without a login: `TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:<OWNER>/<REPO>:pull" | jq -r .token)`, then `curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.oci.image.index.v1+json' "https://ghcr.io/v2/<OWNER>/<REPO>/manifests/<VERSION>"`. `200` is public. `401` or `403` means the image is published and private: don't halt, and report it with the package settings page (`https://github.com/users/<OWNER>/packages/container/<REPO>/settings`, or `/orgs/<OWNER>/…` for an organization) as the one step left for the owner
   - The manifest check is the whole verification available on a single-arch host. Running the published image for a foreign architecture (`docker run --platform linux/amd64` on an arm64 host) is emulation and hits the same bun/QEMU assertion the build stage avoids, so a failure there says nothing about the image. Verifying a foreign-arch image by running it requires a native host of that architecture.
 
 If any check fails, halt and report which destination is unreachable. A successful `docker push` or `bun publish` exit code does not guarantee the artifact is queryable — registry propagation delays, auth scoping, and partial failures all exist.
@@ -326,8 +328,9 @@ If any check fails, halt and report which destination is unreachable. A successf
 - [ ] Release PR mode: PR reports `MERGED`; remote and local `release/<version>` deleted
 - [ ] `bun publish --access public` succeeds
 - [ ] `bun run publish-mcp` succeeds (if `server.json` present)
-- [ ] `bun run bundle` (if `manifest.json` present) + `bun run release:github` succeeds
+- [ ] `.mcpb` built and checked before the tag is pushed (if `manifest.json` present); `bun run release:github` succeeds
 - [ ] Docker buildx multi-arch push succeeds (if `Dockerfile` present)
 - [ ] All published artifacts verified reachable (npm, MCP Registry, GH Release asset, GHCR manifest)
 - [ ] On re-invocation: idempotent-success signals recognized for already-published destinations
+- [ ] GHCR image pulls without a login, or the report says it is private and links the package settings page
 - [ ] Deployed artifact URLs reported to the user

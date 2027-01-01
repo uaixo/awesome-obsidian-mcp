@@ -8,13 +8,16 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { obsidianManageTags } from '@/mcp-server/tools/definitions/obsidian-manage-tags.tool.js';
+import { obsidianOpenInUi } from '@/mcp-server/tools/definitions/obsidian-open-in-ui.tool.js';
 import type { NoteTarget } from '@/services/obsidian/types.js';
 import {
   installMovingTargetVault,
   MOVING_TARGET_NOTES,
   markdownText,
+  mockResponse,
   setupHarness,
 } from '../helpers.js';
+import { installNoteVault, withByteOrderMark } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -165,28 +168,38 @@ describe('obsidian_manage_tags / remove', () => {
   it.each([
     ['omitted', undefined],
     ['empty', []],
-  ])('throws tags_required (ValidationError) when tags is %s', async (_label, tags) => {
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/N.md', method: 'GET' })
-      .reply(200, noteJson('body', { tags: ['a'] }, ['a']), {
-        headers: { 'content-type': 'application/json' },
-      });
+  ])(
+    'throws tags_required (ValidationError) when tags is %s without hitting upstream',
+    async (_label, tags) => {
+      let gets = 0;
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(() => {
+          gets++;
+          return {
+            statusCode: 200,
+            data: noteJson('body', { tags: ['a'] }, ['a']),
+            responseOptions: { headers: { 'content-type': 'application/json' } },
+          };
+        });
 
-    await expect(
-      obsidianManageTags.handler(
-        obsidianManageTags.input.parse({
-          target: { type: 'path', path: 'N.md' },
-          operation: 'remove',
-          tags,
-        }),
-        createMockContext({ errors: obsidianManageTags.errors }),
-      ),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      data: { reason: 'tags_required' },
-    });
-  });
+      await expect(
+        obsidianManageTags.handler(
+          obsidianManageTags.input.parse({
+            target: { type: 'path', path: 'N.md' },
+            operation: 'remove',
+            tags,
+          }),
+          createMockContext({ errors: obsidianManageTags.errors }),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'tags_required' },
+      });
+      expect(gets).toBe(0);
+    },
+  );
 });
 
 /**
@@ -203,7 +216,7 @@ describe('obsidian_manage_tags / a mixed-type tags sequence keeps its non-string
     'tags:',
     '  - keep # a trailing comment',
     '  - 42',
-    '  - { meta: preserved }',
+    '  - {meta: preserved}',
     'other: yes',
     '---',
     'body',
@@ -239,7 +252,7 @@ describe('obsidian_manage_tags / a mixed-type tags sequence keeps its non-string
 
   it('appends without rewriting the entries it does not recognize', async () => {
     expect(await run('add', ['added'])).toBe(
-      MIXED.replace('  - { meta: preserved }', '  - { meta: preserved }\n  - added'),
+      MIXED.replace('  - {meta: preserved}', '  - {meta: preserved}\n  - added'),
     );
   });
 
@@ -897,6 +910,12 @@ describe('obsidian_manage_tags writes to the note its read resolved', () => {
       '/periodic/weekly/2026/10/01/',
       { readPaths: ['work'] },
     ],
+    [
+      'active, OBSIDIAN_READ_PATHS + OBSIDIAN_WRITE_PATHS',
+      { type: 'active' },
+      '/active/',
+      { readPaths: ['work'], writePaths: ['work'] },
+    ],
   ])('%s', async (_label, target, route, config) => {
     const { first, second, body } = MOVING_TARGET_NOTES;
     const vault = installMovingTargetVault(config);
@@ -917,5 +936,621 @@ describe('obsidian_manage_tags writes to the note its read resolved', () => {
     expect(vault.requests.at(-1)).toBe(`GET /vault/${first}`);
     expect(vault.notes[first]).toContain('moved');
     expect(vault.notes[second]).toBe(body(second));
+  });
+});
+
+describe('obsidian_manage_tags / tag validation on add (#192)', () => {
+  const NOTE = ['---', 'tags:', '  - existing', '---', 'Body line.\n'].join('\n');
+
+  it.each<['frontmatter' | 'inline' | 'both', string, string[], string[]]>([
+    ['frontmatter', 'all-digit', ['2024'], ['2024']],
+    ['inline', 'all-digit', ['2024'], ['2024']],
+    ['both', 'all-digit', ['2024'], ['2024']],
+    ['frontmatter', 'space', ['my tag'], ['my tag']],
+    ['inline', 'comma', ['a,b'], ['a,b']],
+    ['both', 'embedded hash', ['a#b'], ['a#b']],
+    ['frontmatter', 'bare hash', ['#'], ['#']],
+    ['inline', 'whitespace only', ['   '], ['   ']],
+    ['both', 'hash with space', ['# foo'], ['# foo']],
+    ['frontmatter', 'mixed valid and invalid', ['ok', '2024', 'my tag'], ['2024', 'my tag']],
+    ['inline', 'mixed valid and invalid', ['ok', 'a,b', '#'], ['a,b', '#']],
+    ['both', 'mixed valid and invalid', ['ok', 'a#b', '   ', '# foo'], ['a#b', '   ', '# foo']],
+  ])(
+    'rejects %s (%s) with invalid_tag on both wire surfaces and issues zero requests',
+    async (location, _label, tags, expectedInvalid) => {
+      const pool = harness.current().pool;
+      let gets = 0;
+      let puts = 0;
+      pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(() => {
+        gets++;
+        return {
+          statusCode: 200,
+          data: noteJson(NOTE, { tags: ['existing'] }, ['existing']),
+          responseOptions: { headers: { 'content-type': 'application/json' } },
+        };
+      });
+      pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply(() => {
+        puts++;
+        return { statusCode: 200, data: '' };
+      });
+
+      const res = await runToolContract(obsidianManageTags, {
+        target: { type: 'path', path: 'N.md' },
+        operation: 'add',
+        location,
+        tags,
+      });
+
+      expect(res.isError).toBe(true);
+      const error = (
+        res.structuredContent as {
+          error: {
+            code: number;
+            message: string;
+            data: { reason: string; invalidTags: string[]; recovery: { hint: string } };
+          };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('invalid_tag');
+      expect(error.data.invalidTags).toEqual(expectedInvalid);
+      expect(error.data.recovery.hint).toBe(declaredRecovery('invalid_tag'));
+
+      const text = markdownText(
+        res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+      );
+      expect(text).toContain(error.message);
+      expect(text).toContain(declaredRecovery('invalid_tag'));
+      expect(text).toContain('invalid_tag');
+      expect(puts).toBe(0);
+      expect(gets).toBe(0);
+    },
+  );
+
+  it('keeps valid tags working on add (including leading # and Unicode)', async () => {
+    const validTags = [
+      '#hash',
+      'a/b',
+      '2024x',
+      'ok-tag/sub',
+      '123/456',
+      '123-456',
+      '12_34',
+      '_tag',
+      '-tag',
+      'café',
+      '日本語',
+      '✅done',
+      '١٢٣',
+    ];
+    const expectedApplied = validTags.map((t) => t.replace(/^#+/, ''));
+    let putBody = '';
+    const pool = harness.current().pool;
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson(NOTE, { tags: ['existing'] }, ['existing']), {
+        headers: { 'content-type': 'application/json' },
+      });
+    pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply((opts) => {
+      putBody = String(opts.body ?? '');
+      return { statusCode: 200, data: '' };
+    });
+    pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(() => ({
+      statusCode: 200,
+      data: noteJson(putBody, { tags: ['existing', ...expectedApplied] }, [
+        'existing',
+        ...expectedApplied,
+      ]),
+      responseOptions: { headers: { 'content-type': 'application/json' } },
+    }));
+
+    const res = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'add',
+      location: 'frontmatter',
+      tags: validTags,
+    });
+
+    expect(res.isError).toBeFalsy();
+    const { result } = obsidianManageTags.output.parse(res.structuredContent);
+    if (result.operation !== 'add') throw new Error('expected add branch');
+    expect(result.applied).toEqual(expectedApplied);
+    expect(result.skipped).toEqual([]);
+    expect(putBody).toContain('- hash');
+    expect(putBody).toContain('- ١٢٣');
+  });
+
+  it('keeps remove lenient on legacy invalid tags (2024, my tag, a,b)', async () => {
+    const legacy = [
+      '---',
+      'tags:',
+      "  - '2024'",
+      '  - my tag',
+      '  - a,b',
+      '  - keep',
+      '---',
+      'Body\n',
+    ].join('\n');
+    const after = ['---', 'tags:', '  - keep', '---', 'Body\n'].join('\n');
+    let putBody = '';
+    const pool = harness.current().pool;
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson(legacy, { tags: ['2024', 'my tag', 'a,b', 'keep'] }, ['keep']), {
+        headers: { 'content-type': 'application/json' },
+      });
+    pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply((opts) => {
+      putBody = String(opts.body ?? '');
+      return { statusCode: 200, data: '' };
+    });
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson(after, { tags: ['keep'] }, ['keep']), {
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const res = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'remove',
+      location: 'frontmatter',
+      tags: ['2024', 'my tag', 'a,b'],
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(putBody).toBe(after);
+    const { result } = obsidianManageTags.output.parse(res.structuredContent);
+    if (result.operation !== 'remove') throw new Error('expected remove branch');
+    expect(result.applied).toEqual(['2024', 'my tag', 'a,b']);
+  });
+});
+
+type ContractResult = Awaited<ReturnType<typeof runToolContract>>;
+const resultOf = (res: ContractResult) =>
+  (res.structuredContent as { result: Record<string, unknown> }).result;
+const errorOf = (res: ContractResult) => (res.structuredContent as { error: unknown }).error;
+
+describe.each(['5.6.0', '5.4.0'] as const)(
+  'obsidian_manage_tags / calls sharing a note — plugin %s',
+  (plugin) => {
+    const target = { type: 'path', path: 'N.md' } as const;
+
+    it('three adds sent at once all land, each reporting its own tag', async () => {
+      const vault = installNoteVault({ 'N.md': 'body\n' }, { plugin });
+      const results = await Promise.all(
+        ['a', 'b', 'c'].map((tag) =>
+          runToolContract(obsidianManageTags, { target, operation: 'add', tags: [tag] }),
+        ),
+      );
+      expect(results.map(resultOf)).toMatchObject([
+        { applied: ['a'], previousSizeInBytes: 5 },
+        { applied: ['b'] },
+        { applied: ['c'] },
+      ]);
+      expect(vault.text('N.md')).toBe('---\ntags:\n  - a\n  - b\n  - c\n---\nbody\n');
+    });
+
+    it('an active note changed between resolving it and its turn keeps that change', async () => {
+      const vault = installNoteVault({ 'N.md': 'body\n' }, { plugin, active: 'N.md' });
+      vault.after = ({ route }) => {
+        if (route === '/active/') vault.outside('N.md', 'body\nlate\n');
+      };
+      const res = await runToolContract(obsidianManageTags, {
+        target: { type: 'active' },
+        operation: 'add',
+        tags: ['a'],
+      });
+      expect(res.isError).toBeFalsy();
+      expect(vault.text('N.md')).toBe('---\ntags:\n  - a\n---\nbody\nlate\n');
+    });
+  },
+);
+
+describe('obsidian_manage_tags / a note another program changes during the edit', () => {
+  const add = (tags: string[]) =>
+    runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'add',
+      location: 'inline',
+      tags,
+    });
+
+  it('reports what the written attempt applied and skipped, and the size it edited', async () => {
+    const vault = installNoteVault({ 'N.md': 'body\n' });
+    vault.outside('N.md', 'body #a\n', { seen: false });
+    const res = await add(['a', 'b']);
+    expect(resultOf(res)).toMatchObject({
+      applied: ['b'],
+      skipped: ['a'],
+      previousSizeInBytes: 8,
+      currentSizeInBytes: Buffer.byteLength(vault.text('N.md') ?? ''),
+    });
+    expect(vault.text('N.md')).toContain('body #a\n');
+    expect(vault.text('N.md')).toContain('#b');
+  });
+
+  it('writes nothing when the change already holds every tag, and reports the note as it is', async () => {
+    const vault = installNoteVault({ 'N.md': 'body\n' });
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside('N.md', 'body #a\n');
+    };
+    const res = await add(['a']);
+    expect(resultOf(res)).toMatchObject({
+      applied: [],
+      skipped: ['a'],
+      tags: ['a'],
+      previousSizeInBytes: 8,
+      currentSizeInBytes: 8,
+    });
+    expect(vault.text('N.md')).toBe('body #a\n');
+  });
+
+  it('fails conflict with its declared recovery on both surfaces when the note keeps changing', async () => {
+    const vault = installNoteVault({ 'N.md': 'body\n' });
+    let n = 0;
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside('N.md', `body ${++n}\n`);
+    };
+    const res = await add(['a']);
+    expect(res.isError).toBe(true);
+    expect(errorOf(res)).toMatchObject({
+      code: JsonRpcErrorCode.Conflict,
+      data: { reason: 'conflict', recovery: { hint: declaredRecovery('conflict') } },
+    });
+    expect(JSON.stringify(res.content)).toContain('nothing was written');
+    expect(vault.text('N.md')).toBe('body 4\n');
+  });
+});
+
+describe('obsidian_manage_tags / a file that is not .md', () => {
+  it('keeps a byte-order mark, and counts it in both sizes', async () => {
+    const vault = installNoteVault({ 'p.mdx': withByteOrderMark('# Hi\n') });
+    const res = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'p.mdx' },
+      operation: 'add',
+      tags: ['x'],
+      location: 'inline',
+    });
+    const text = vault.text('p.mdx') ?? '';
+    expect(text).toMatch(/^\ufeff# Hi\n[^\ufeff]*#x/);
+    expect(res.structuredContent).toMatchObject({
+      result: { previousSizeInBytes: 8, currentSizeInBytes: vault.bytes('p.mdx')?.length },
+    });
+  });
+
+  it('an add that finds its tag already in the text changes nothing, so it is not refused', async () => {
+    const vault = installNoteVault({ 'a.txt': 'has #x already\n' });
+    const res = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'a.txt' },
+      operation: 'add',
+      tags: ['x'],
+      location: 'inline',
+    });
+    expect(res.structuredContent).toMatchObject({ result: { applied: [], skipped: ['x'] } });
+    expect(vault.log.filter((line) => line.startsWith('PUT'))).toEqual([]);
+  });
+});
+
+const textOf = (res: ContractResult) =>
+  markdownText(res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'));
+const noticeOf = (res: ContractResult) =>
+  (res.structuredContent as { notice?: string }).notice ?? null;
+
+/** Run the tool on `N.md`. */
+const callTags = (args: {
+  location?: string;
+  operation: 'add' | 'list' | 'remove';
+  tags?: string[];
+}) =>
+  runToolContract(obsidianManageTags, { target: { type: 'path', path: 'N.md' }, ...args } as never);
+
+const BROKEN = '---\ntitle: Report: Q3 [final\ntags: [alpha]\n---\n';
+const UNREADABLE_NOTICE =
+  'The block between the `---` lines at the top of this note is not valid YAML, so Obsidian reads no properties from it, and any properties and tags in it are missing from this result. To repair it, read the note with `obsidian_get_note` (`format: "content"`) and edit the block with `obsidian_replace_in_note` (`scope: "frontmatter"`).';
+const ADD_ADVICE = (location: string) =>
+  `Obsidian treats such tags as one, but \`obsidian_list_tags\` counts each spelling apart. If one tag was meant, remove the spelling you don't want with \`operation: "remove"\` and \`location: "${location}"\`.`;
+const REMOVE_ADVICE = (location: string) =>
+  `Tags match exactly, so to remove one, send it as it is spelled on the note, with \`location: "${location}"\`.`;
+
+describe('obsidian_manage_tags / a tag that differs only in letter case', () => {
+  it.each<[string, string, Parameters<typeof callTags>[0], string]>([
+    [
+      'an add beside a frontmatter tag',
+      '---\ntags: [draft]\n---\nBody\n',
+      { operation: 'add', tags: ['Draft'] },
+      `Added \`Draft\` beside \`draft\`, which differs only in letter case. ${ADD_ADVICE('both')}`,
+    ],
+    [
+      'an add to the frontmatter beside an inline tag',
+      'Body #draft\n',
+      { operation: 'add', tags: ['Draft'] },
+      `Added \`Draft\` beside \`draft\`, which differs only in letter case. ${ADD_ADVICE('both')}`,
+    ],
+    [
+      'an inline add beside two spellings, in note order',
+      '---\ntags: [DRAFT]\n---\nBody #draft\n',
+      { operation: 'add', tags: ['Draft', 'new'], location: 'inline' },
+      `Added \`Draft\` beside \`DRAFT\` and \`draft\`, which differ only in letter case. ${ADD_ADVICE('both')}`,
+    ],
+    [
+      'a remove of a tag that sits in the body',
+      '---\ntags: [other]\n---\nBody #draft\n',
+      { operation: 'remove', tags: ['Draft', 'other'] },
+      `No \`Draft\` tag was found, but the note has \`draft\`, which differs only in letter case. ${REMOVE_ADVICE('both')}`,
+    ],
+    [
+      'a remove of two tags',
+      '---\ntags: [draft, wip]\n---\n',
+      { operation: 'remove', tags: ['Draft', 'WIP'], location: 'both' },
+      `No \`Draft\` tag was found, but the note has \`draft\`, which differs only in letter case. No \`WIP\` tag was found, but the note has \`wip\`, which differs only in letter case. ${REMOVE_ADVICE('both')}`,
+    ],
+    [
+      'an inline remove under a block that is not properties',
+      '---\n**Bold** text\n---\nBody #draft\n',
+      { operation: 'remove', tags: ['Draft'], location: 'inline' },
+      `No \`Draft\` tag was found, but the note has \`draft\`, which differs only in letter case. ${REMOVE_ADVICE('inline')}`,
+    ],
+    [
+      'an inline remove on a note whose YAML is broken, with both notices',
+      `${BROKEN}Body #draft\n`,
+      { operation: 'remove', tags: ['Draft'], location: 'inline' },
+      `No \`Draft\` tag was found, but the note has \`draft\`, which differs only in letter case. ${REMOVE_ADVICE('inline')} ${UNREADABLE_NOTICE}`,
+    ],
+    [
+      'an inline add on a note whose YAML is broken, with both notices',
+      `${BROKEN}Body #draft\n`,
+      { operation: 'add', tags: ['Draft'], location: 'inline' },
+      `Added \`Draft\` beside \`draft\`, which differs only in letter case. ${ADD_ADVICE('inline')} ${UNREADABLE_NOTICE}`,
+    ],
+  ])('is named on both surfaces by %s, and its advice works', async (_label, note, op, notice) => {
+    const vault = installNoteVault({ 'N.md': note });
+    const res = await callTags(op);
+    expect(noticeOf(res)).toBe(notice);
+    expect(textOf(res)).toContain(markdownText(notice));
+
+    // The advice, followed to the letter: each spelling named, at the location named.
+    const spelled = [...notice.matchAll(/`((?:draft|wip))`/gi)].map((m) => m[1] as string);
+    const others = [...new Set(spelled)].filter((tag) => !op.tags?.includes(tag));
+    const location = /`location: "(\w+)"`/.exec(notice)?.[1] as string;
+    const followed = await callTags({ operation: 'remove', tags: others, location });
+    expect(resultOf(followed)).toMatchObject({ applied: others, skipped: [] });
+    expect(vault.text('N.md')).not.toMatch(/\b(?:draft|wip)\b/);
+  });
+
+  it.each<[string, string, Parameters<typeof callTags>[0]]>([
+    [
+      'an add of a tag already there beside another spelling',
+      '---\ntags: [draft, Draft]\n---\n',
+      { operation: 'add', tags: ['Draft'] },
+    ],
+    [
+      'a remove of a tag that has another spelling beside it',
+      '---\ntags: [draft, Draft]\n---\n',
+      { operation: 'remove', tags: ['draft'] },
+    ],
+    [
+      'a remove of a tag the body holds under that exact name',
+      '---\ntags: [DRAFT]\n---\n#draft\n',
+      { operation: 'remove', tags: ['draft'] },
+    ],
+    [
+      'an add of a nested tag beside its parent',
+      '---\ntags: [draft]\n---\n',
+      { operation: 'add', tags: ['Draft/x'] },
+    ],
+    ['a remove of a tag with no other spelling', 'Body\n', { operation: 'remove', tags: ['x'] }],
+    ['a list', '---\ntags: [draft]\n---\n#Draft\n', { operation: 'list', tags: ['DRAFT'] }],
+  ])('is left out of %s', async (_label, note, op) => {
+    installNoteVault({ 'N.md': note });
+    const res = await callTags(op);
+    expect(res.isError).toBeFalsy();
+    expect(noticeOf(res)).toBeNull();
+  });
+});
+
+describe('obsidian_manage_tags / a note whose YAML does not parse', () => {
+  it.each<[string, Parameters<typeof callTags>[0], object]>([
+    ['list', { operation: 'list' }, { tags: { frontmatter: [], inline: ['here'], all: ['here'] } }],
+    [
+      'an inline add',
+      { operation: 'add', tags: ['new'], location: 'inline' },
+      { applied: ['new'], tags: ['here', 'new'] },
+    ],
+    [
+      'an inline remove',
+      { operation: 'remove', tags: ['here'], location: 'inline' },
+      { applied: ['here'], tags: [] },
+    ],
+  ])('%s goes through and says what is missing, on both surfaces', async (_label, op, result) => {
+    installNoteVault({ 'N.md': `${BROKEN}Body #here\n` });
+    const res = await callTags(op);
+    expect(res.isError).toBeFalsy();
+    expect(resultOf(res)).toMatchObject(result);
+    expect(noticeOf(res)).toBe(UNREADABLE_NOTICE);
+    expect(textOf(res)).toContain(markdownText(UNREADABLE_NOTICE));
+  });
+
+  it.each([
+    ['no block', 'Body\n'],
+    ['an empty block', '---\n---\nBody\n'],
+    ['prose between two rules', '---\n**Bold** text\n---\nBody\n'],
+    ['properties', '---\ntags: [alpha]\n---\nBody\n'],
+  ])('has no notice with %s', async (_label, note) => {
+    installNoteVault({ 'N.md': note });
+    expect(noticeOf(await callTags({ operation: 'list' }))).toBeNull();
+    const added = await callTags({ operation: 'add', tags: ['new'], location: 'inline' });
+    expect(noticeOf(added)).toBeNull();
+  });
+});
+
+describe('obsidian_manage_tags / the tags it reports after a change', () => {
+  /**
+   * Answer note JSON with the properties and tags of `older`: from the first
+   * `PUT` on, as Obsidian can right after a write, or from the first `GET`.
+   */
+  const lagBehind = (
+    vault: ReturnType<typeof installNoteVault>,
+    older: { frontmatter: object; tags: string[] },
+    from: 'PUT' | 'GET' = 'PUT',
+  ) => {
+    let started = false;
+    vault.after = ({ headers, method }) => {
+      started ||= method === from;
+      if (!started || method !== 'GET' || !headers.get('accept')?.includes('note+json')) return;
+      return mockResponse(JSON.stringify({ ...noteJson(vault.text('N.md') ?? ''), ...older }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'content-disposition': 'attachment' },
+      });
+    };
+  };
+
+  it.each<[string, string, Parameters<typeof callTags>[0], string[]]>([
+    [
+      'a frontmatter add',
+      '---\ntags: [keep]\n---\n#stay\n',
+      { operation: 'add', tags: ['x'] },
+      ['keep', 'stay', 'x'],
+    ],
+    [
+      'an inline add',
+      '---\ntags: [keep]\n---\n#stay\n',
+      { operation: 'add', tags: ['x'], location: 'inline' },
+      ['keep', 'stay', 'x'],
+    ],
+    [
+      'a frontmatter remove',
+      '---\ntags: [keep, x]\n---\n#stay\n',
+      { operation: 'remove', tags: ['x'] },
+      ['keep', 'stay'],
+    ],
+    [
+      'an inline remove',
+      '---\ntags: [keep]\n---\n#x and #stay\n',
+      { operation: 'remove', tags: ['x'], location: 'inline' },
+      ['keep', 'stay'],
+    ],
+    [
+      'a remove at both locations',
+      '---\ntags: [keep, x]\n---\n#x and #stay\n',
+      { operation: 'remove', tags: ['x'], location: 'both' },
+      ['keep', 'stay'],
+    ],
+    [
+      'a frontmatter remove of a tag the body still has',
+      '---\ntags: [keep, x]\n---\n#x and #stay\n',
+      { operation: 'remove', tags: ['x'] },
+      ['keep', 'stay', 'x'],
+    ],
+  ])(
+    'hold what %s changed when Obsidian answers from the text before it',
+    async (_label, note, op, tags) => {
+      const vault = installNoteVault({ 'N.md': note });
+      const older = (await vault.service.getNoteJson(createMockContext(), {
+        type: 'path',
+        path: 'N.md',
+      })) as { frontmatter: object; tags: string[] };
+      lagBehind(vault, { frontmatter: older.frontmatter, tags: older.tags });
+      const reported = resultOf(await callTags(op)).tags as string[];
+      expect(reported.toSorted()).toEqual(tags);
+    },
+  );
+
+  it('hold the frontmatter tags of a note Obsidian has not indexed yet', async () => {
+    const vault = installNoteVault({ 'N.md': '---\ntags: [keep]\n---\n' });
+    lagBehind(vault, { frontmatter: {}, tags: [] });
+    const res = await callTags({ operation: 'add', tags: ['x'] });
+    expect(resultOf(res).tags).toEqual(['keep', 'x']);
+  });
+
+  it('leave out a tag Obsidian still lists from a frontmatter older than the call', async () => {
+    const vault = installNoteVault({ 'N.md': '---\ntags: [keep]\n---\n' });
+    lagBehind(vault, { frontmatter: { tags: ['keep', 'gone'] }, tags: ['keep', 'gone'] });
+    const res = await callTags({ operation: 'add', tags: ['x'] });
+    expect(resultOf(res).tags).toEqual(['keep', 'x']);
+  });
+
+  it('include the ones under `Tags`, which list, add, and remove all use', async () => {
+    const vault = installNoteVault({ 'N.md': '---\nTags: [x]\n---\n#in\n' });
+    expect(resultOf(await callTags({ operation: 'list' })).tags).toEqual({
+      frontmatter: ['x'],
+      inline: ['in'],
+      all: ['x', 'in'],
+    });
+    const added = await callTags({ operation: 'add', tags: ['y'] });
+    expect(vault.text('N.md')).toBe('---\nTags: [x, y]\n---\n#in\n');
+    expect(resultOf(added)).toMatchObject({ applied: ['y'], tags: ['in', 'x', 'y'] });
+    expect(textOf(added)).toContain('All tags now (3): #in #x #y');
+    const removed = await callTags({ operation: 'remove', tags: ['x'] });
+    expect(resultOf(removed)).toMatchObject({ applied: ['x'], tags: ['in', 'y'] });
+  });
+
+  it.each<[string, string, object, Parameters<typeof callTags>[0], string[]]>([
+    [
+      'a number in the list',
+      '---\ntags: [2024, a]\n---\n',
+      { frontmatter: { tags: [2024, 'b'] }, tags: ['2024', 'b'] },
+      { operation: 'remove', tags: ['a'] },
+      ['2024'],
+    ],
+    [
+      'an inline tag only Obsidian reads, under a name the frontmatter loses',
+      '---\ntags: [yg]\n---\n |a|b|\n|-|-|\n|#yg|x|\n',
+      { frontmatter: {}, tags: ['yg'] },
+      { operation: 'remove', tags: ['yg'] },
+      ['yg'],
+    ],
+    [
+      'the words of a string, which it does not count',
+      '---\ntags: a, b\n---\n',
+      { frontmatter: { tags: 'a, b' }, tags: ['x'] },
+      { operation: 'add', tags: ['x'], location: 'inline' },
+      ['x'],
+    ],
+    [
+      'the words of a string under `Tags`',
+      '---\nTags: a, b\n---\n',
+      { frontmatter: { Tags: 'a, b' }, tags: ['x'] },
+      { operation: 'add', tags: ['x'], location: 'inline' },
+      ['x'],
+    ],
+    [
+      'a string of one word, which it counts',
+      '---\ntags: draft\n---\n',
+      { frontmatter: { tags: 'draft' }, tags: ['x'] },
+      { operation: 'add', tags: ['x'], location: 'inline' },
+      ['x', 'draft'],
+    ],
+    [
+      'a string of one word with spaces around it',
+      '---\ntags: " draft "\n---\n',
+      { frontmatter: { tags: ' draft ' }, tags: [] },
+      { operation: 'remove', tags: ['absent'] },
+      ['draft'],
+    ],
+    [
+      'a `tags` list after `Tags`, which it takes no tags from',
+      '---\nTags: [a]\ntags: [b]\n---\n#c\n',
+      { frontmatter: { Tags: ['a'], tags: ['b'] }, tags: ['b', 'c'] },
+      { operation: 'remove', tags: ['absent'] },
+      ['c', 'a'],
+    ],
+    [
+      'a tag that the unused list and the body share',
+      '---\nTags: [a]\ntags: [b]\n---\n#b\n',
+      { frontmatter: { Tags: ['a'], tags: ['b'] }, tags: ['b'] },
+      { operation: 'remove', tags: ['absent'] },
+      ['b', 'a'],
+    ],
+  ])('follow Obsidian on %s', async (_label, note, answer, op, tags) => {
+    const vault = installNoteVault({ 'N.md': note });
+    // From the first read, since a call that changes nothing sends no `PUT`.
+    lagBehind(vault, answer as { frontmatter: object; tags: string[] }, 'GET');
+    expect(resultOf(await callTags(op)).tags).toEqual(tags);
+  });
+});
+
+describe('obsidian_manage_tags / not_text', () => {
+  it('has a recovery for a file obsidian_open_in_ui refuses', () => {
+    expect(declaredRecovery('not_text')).toContain('if that fails with `unopenable_path`');
+    expect(obsidianOpenInUi.errors?.map((e) => e.reason)).toContain('unopenable_path');
   });
 });

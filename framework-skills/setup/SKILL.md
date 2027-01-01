@@ -4,7 +4,7 @@ description: >
   Post-init orientation for an MCP server built on @cyanheads/mcp-ts-core. Use after running `@cyanheads/mcp-ts-core init` to understand the project structure, conventions, and skill sync model. Also use when onboarding to an existing project for the first time.
 metadata:
   author: cyanheads
-  version: "1.13"
+  version: "1.17"
   audience: external
   type: workflow
 ---
@@ -15,7 +15,7 @@ This skill assumes `bunx @cyanheads/mcp-ts-core init [name]` has already run. Th
 
 ## Agent Protocol File
 
-The init CLI generates both `CLAUDE.md` and `AGENTS.md` with identical content — `CLAUDE.md` is read by Claude Code, `AGENTS.md` by Codex, Cursor, Windsurf, and other agents. **Keep both.** Shipping both keeps the project agent-agnostic, and they're cheap to hold in sync: edit one, then `cp CLAUDE.md AGENTS.md` (the framework keeps its own pair byte-identical the same way, enforced by `check-docs-sync`). Only delete one if you're certain the project will never be opened by the other family of agents.
+The init CLI generates both `CLAUDE.md` and `AGENTS.md` with identical content — `CLAUDE.md` is read by Claude Code, `AGENTS.md` by Codex and other agents. **Keep both.** Shipping both keeps the project agent-agnostic, and they're cheap to hold in sync: edit one, then `cp CLAUDE.md AGENTS.md` (the framework keeps its own pair byte-identical the same way, enforced by `check-docs-sync`). Only delete one if you're certain the project will never be opened by the other family of agents.
 
 For the full framework docs, read `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` (or its identical twin `AGENTS.md`) once per session. It contains the exports catalog, tool/resource/prompt contracts, error codes, context API, and common import patterns.
 
@@ -25,10 +25,11 @@ What `init` actually creates:
 
 ```text
 CLAUDE.md                                       # Agent protocol — Claude Code
-AGENTS.md                                       # Agent protocol — other agents (Codex, Cursor, etc.)
+AGENTS.md                                       # Agent protocol — other agents (Codex, etc.)
 package.json                                    # Starter deps + scripts (placeholders substituted on init)
 tsconfig.json                                   # Typecheck config — covers src/ and tests/, emits nothing
 tsconfig.build.json                             # Build config — emits src/ to dist/, tests excluded
+tsconfig.scripts.json                           # Scripts typecheck config — covers scripts/, emits nothing
 vitest.config.ts                                # Test runner config
 biome.json                                      # Lint + format config
 devcheck.config.json                            # Which devcheck steps to run
@@ -119,7 +120,7 @@ Copy all project skills into your agent's skill directory so they're available a
 mkdir -p .claude/skills && cp -R framework-skills/* .claude/skills/
 ```
 
-**For other agents** (Codex, Cursor, Windsurf, etc.) — copy to the equivalent directory (e.g., `.codex/skills/`, `.cursor/skills/`).
+**For other agents** (Codex, etc.) — copy to the equivalent directory (e.g., `.codex/skills/`, `.agents/skills/`).
 
 This step is the **bootstrap** — it creates the agent directory. From then on, use the `maintenance` skill to refresh it after package updates (Phase B). Maintenance only refreshes directories that already exist; it won't create a new agent directory on your behalf.
 
@@ -128,7 +129,7 @@ This step is the **bootstrap** — it creates the agent directory. From then on,
 Complete these one-time setup tasks:
 
 1. **Install dependencies** — `bun install`
-2. **Update dependencies to latest** — `bun update --latest`. The scaffolded `package.json` pins minimum versions from when the framework was published; updating ensures you start with the latest compatible releases.
+2. **Update dependencies to latest** — `bun update --latest`. The scaffolded `package.json` pins minimum versions from when the framework was published; updating ensures you start with the latest compatible releases. `--latest` ignores peer ranges, so run `npm ls <package>` for each package it moved to a new major. Put one marked `invalid` back to the range it names, and hold it in `devcheck.config.json` `outdated.allowlist` with the reason. Leave `@opentelemetry/api` at the scaffold's range, which is the framework's own; the allowlist already holds it.
 3. **Initialize git** — use your git tools: init the repo, stage all files, and commit with message `chore: scaffold from @cyanheads/mcp-ts-core`
 4. **Verify the substituted server name** — when `init` runs without a `[name]` argument, the package name defaults to the cwd directory name. If that's not what you want as the published server name, update `package.json`, `CLAUDE.md`/`AGENTS.md`, and `server.json` to your actual server name.
 5. **Populate the publishing identity** — the scaffold ships identity fields empty on purpose, so the first `devcheck` run is a to-do list rather than a green light. These fail the gate until they are set:
@@ -139,6 +140,7 @@ Complete these one-time setup tasks:
    | `.claude-plugin/plugin.json` | `description` | `lint:packaging` |
    | `.codex-plugin/plugin.json` | `description`, `interface.shortDescription`, `interface.longDescription` | `lint:packaging` |
    | `plugin.json` | `description` | `lint:packaging` |
+   | `package.json` | `author`, when `init` found no git `user.name` (its summary says whether it filled the field) | `lint:packaging` |
 
    Fill the rest of the same blocks while you are in them — `package.json` `description` and `repository.url`, all three plugin manifests' `author` / `homepage` / `repository` / `keywords`, the Codex manifest's `interface.developerName` / `category` / `websiteURL`, and `manifest.json` `description` / `author.name`. Nothing gates them, and every install surface reads them.
 
